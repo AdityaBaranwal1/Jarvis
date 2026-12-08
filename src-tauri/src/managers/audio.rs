@@ -22,6 +22,18 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SILERO_VAD_THRESHOLD: f32 = 0.3;
 const EARSHOT_VAD_THRESHOLD: f32 = 0.5;
 
+// Jarvis: the playback endpoint we "muted" via volume attenuation (its
+// IMMDevice ID, UTF-16 without the terminator) and its master-volume scalar
+// before that. We avoid IAudioEndpointVolume::SetMute on Windows because the
+// resulting AudioSessionStateChanged storm can leave Chromium-based apps
+// (browsers playing video, Electron apps, etc.) stuck silent after the unmute,
+// requiring a manual endpoint reinit (e.g. toggling Windows Sonic) to recover.
+// Attenuating master volume to 0.0 produces the same audible effect without
+// touching mute state, so no session-state event is fired. The restore goes to
+// the same endpoint by ID, even if the default output changed meanwhile.
+#[cfg(target_os = "windows")]
+static PRIOR_VOLUME: Mutex<Option<(Vec<u16>, f32)>> = Mutex::new(None);
+
 fn set_mute(mute: bool) {
     // Expected behavior:
     // - Windows: works on most systems using standard audio drivers.
@@ -38,7 +50,10 @@ fn set_mute(mute: bool) {
                     eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
                     MMDeviceEnumerator,
                 },
-                System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
+                System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL,
+                    COINIT_MULTITHREADED,
+                },
             };
 
             macro_rules! unwrap_or_return {
@@ -56,13 +71,39 @@ fn set_mute(mute: bool) {
 
             let all_devices: IMMDeviceEnumerator =
                 unwrap_or_return!(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL));
-            let default_device =
-                unwrap_or_return!(all_devices.GetDefaultAudioEndpoint(eRender, eMultimedia));
-            let volume_interface = unwrap_or_return!(
-                default_device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-            );
 
-            let _ = volume_interface.SetMute(mute, std::ptr::null());
+            if mute {
+                let default_device =
+                    unwrap_or_return!(all_devices.GetDefaultAudioEndpoint(eRender, eMultimedia));
+                let id_ptr = unwrap_or_return!(default_device.GetId());
+                let id: Vec<u16> = id_ptr.as_wide().to_vec();
+                CoTaskMemFree(Some(id_ptr.0 as *const _));
+                let volume_interface = unwrap_or_return!(
+                    default_device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                );
+                if let Ok(current) = volume_interface.GetMasterVolumeLevelScalar() {
+                    *PRIOR_VOLUME.lock().unwrap() = Some((id, current));
+                    let _ = volume_interface.SetMasterVolumeLevelScalar(0.0, std::ptr::null());
+                }
+            } else {
+                let Some((mut id, prior)) = PRIOR_VOLUME.lock().unwrap().take() else {
+                    return;
+                };
+                id.push(0);
+                // The endpoint we attenuated, even if it is no longer the default.
+                let device =
+                    unwrap_or_return!(all_devices.GetDevice(windows::core::PCWSTR(id.as_ptr())));
+                let volume_interface =
+                    unwrap_or_return!(device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None));
+                // If the user turned the volume up during the recording, keep
+                // theirs rather than jumping back to the saved level.
+                let still_attenuated = volume_interface
+                    .GetMasterVolumeLevelScalar()
+                    .map_or(true, |current| current == 0.0);
+                if still_attenuated {
+                    let _ = volume_interface.SetMasterVolumeLevelScalar(prior, std::ptr::null());
+                }
+            }
         }
     }
 
@@ -329,7 +370,11 @@ fn get_mute() -> Option<bool> {
 /// we leave it muted (the user's own state). If it's unknown (`None`), we
 /// default to unmuting so audio is never left stranded muted by us.
 fn restore_mute(prev_muted: Option<bool>) {
-    if prev_muted != Some(true) {
+    // Jarvis: on Windows set_mute only attenuates the master volume and
+    // set_mute(false) only puts the saved volume back, never touching the mute
+    // flag, so it must always run: a system that was already muted stays muted
+    // and gets its volume back.
+    if cfg!(target_os = "windows") || prev_muted != Some(true) {
         set_mute(false);
     }
 }
