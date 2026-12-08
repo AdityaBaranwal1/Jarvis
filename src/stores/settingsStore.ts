@@ -85,11 +85,29 @@ const DEFAULT_AUDIO_DEVICE: AudioDevice = {
   is_default: true,
 };
 
+/** Jarvis: the newest updateSetting call per key (see updateSetting). */
+const latestUpdateSeq = new Map<string, number>();
+
+/** The backend's settings as the store keeps them (device "Default" names). */
+const normalizeSettings = (settings: Settings): Settings => ({
+  ...settings,
+  always_on_microphone: settings.always_on_microphone ?? false,
+  selected_microphone: settings.selected_microphone ?? "Default",
+  clamshell_microphone: settings.clamshell_microphone ?? "Default",
+  selected_output_device: settings.selected_output_device ?? "Default",
+});
+
 const settingUpdaters: {
   [K in keyof Settings]?: (value: Settings[K]) => Promise<unknown>;
 } = {
-  always_on_microphone: (value) =>
-    commands.updateMicrophoneMode(value as boolean),
+  // Jarvis: surface a failed switch (e.g. no usable microphone) so the
+  // toggle reverts, as for selected_channel.
+  always_on_microphone: async (value) => {
+    const result = await commands.updateMicrophoneMode(value as boolean);
+    if (result.status === "error") {
+      throw new Error(result.error);
+    }
+  },
   audio_feedback: (value) =>
     commands.changeAudioFeedbackSetting(value as boolean),
   audio_feedback_volume: (value) =>
@@ -110,12 +128,19 @@ const settingUpdaters: {
     commands.changeShortcutActivationSetting(value as ShortcutActivation),
   hold_threshold_ms: (value) =>
     commands.changeHoldThresholdMsSetting(value as number),
-  selected_microphone: (value) =>
-    commands.setSelectedMicrophone(
+  // Jarvis: the backend refuses a change while recording (or rolls back one
+  // whose device can't open); throwing makes updateSetting restore the shown
+  // value, as for selected_channel.
+  selected_microphone: async (value) => {
+    const result = await commands.setSelectedMicrophone(
       (value as string) === "Default" || value === null
         ? "default"
         : (value as string),
-    ),
+    );
+    if (result.status === "error") {
+      throw new Error(result.error);
+    }
+  },
   selected_channel: async (value) => {
     const result = await commands.setSelectedChannel(
       (value as number | null | undefined) ?? null,
@@ -252,15 +277,7 @@ export const useSettingsStore = create<SettingsStore>()(
       try {
         const result = await commands.getAppSettings();
         if (result.status === "ok") {
-          const settings = result.data;
-          const normalizedSettings: Settings = {
-            ...settings,
-            always_on_microphone: settings.always_on_microphone ?? false,
-            selected_microphone: settings.selected_microphone ?? "Default",
-            clamshell_microphone: settings.clamshell_microphone ?? "Default",
-            selected_output_device:
-              settings.selected_output_device ?? "Default",
-          };
+          const normalizedSettings = normalizeSettings(result.data);
           set({ settings: normalizedSettings, isLoading: false });
         } else {
           console.error("Failed to load settings:", result.error);
@@ -340,9 +357,22 @@ export const useSettingsStore = create<SettingsStore>()(
       const { settings, setUpdating } = get();
       const updateKey = String(key);
       const originalValue = settings?.[key];
+      // Jarvis: only the newest update of a key may revert it or clear its
+      // busy flag, so an older request failing late can't undo a newer one.
+      const seq = (latestUpdateSeq.get(updateKey) ?? 0) + 1;
+      latestUpdateSeq.set(updateKey, seq);
+      const isLatest = () => latestUpdateSeq.get(updateKey) === seq;
 
       setUpdating(updateKey, true);
+      const setKey = (keyValue: Settings[K]) =>
+        set((state) => ({
+          settings: state.settings
+            ? { ...state.settings, [key]: keyValue }
+            : state.settings,
+        }));
 
+      // 1. The update itself. Only its failure reverts the key.
+      let saved = false;
       try {
         set((state) => ({
           settings: state.settings ? { ...state.settings, [key]: value } : null,
@@ -351,15 +381,49 @@ export const useSettingsStore = create<SettingsStore>()(
         const updater = settingUpdaters[key];
         if (updater) {
           await updater(value);
+          saved = true;
         } else if (key !== "bindings" && key !== "selected_model") {
           console.warn(`No handler for setting: ${String(key)}`);
         }
       } catch (error) {
         console.error(`Failed to update setting ${String(key)}:`, error);
-        if (settings) {
-          set({ settings: { ...settings, [key]: originalValue } });
+        // Jarvis: revert only this key, on the current state: restoring the
+        // whole snapshot taken before the await would also undo settings that
+        // were changed (and saved) while this update was pending.
+        if (settings && isLatest()) {
+          setKey(originalValue as Settings[K]);
         }
-      } finally {
+      }
+
+      // 2. Jarvis: after a successful update, show the value the backend
+      // saved. A settings refresh that ran while the update was in flight
+      // (e.g. one triggered by the backend's own settings-changed event) may
+      // have replaced the optimistic value with the old one, and the backend
+      // may have adjusted it (e.g. fallen back to another device). This step
+      // never reverts: if the read fails, the (saved) requested value stays.
+      if (saved && isLatest()) {
+        try {
+          const result = await commands.getAppSettings();
+          if (isLatest()) {
+            if (result.status === "ok") {
+              setKey(normalizeSettings(result.data)[key]);
+            } else {
+              console.error(
+                `Failed to read back setting ${updateKey}:`,
+                result.error,
+              );
+              setKey(value);
+            }
+          }
+        } catch (error) {
+          console.error(`Failed to read back setting ${updateKey}:`, error);
+          if (isLatest()) {
+            setKey(value);
+          }
+        }
+      }
+
+      if (isLatest()) {
         setUpdating(updateKey, false);
       }
     },

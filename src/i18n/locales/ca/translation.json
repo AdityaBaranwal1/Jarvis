@@ -463,6 +463,25 @@
       "volume": {
         "title": "Volum",
         "description": "Ajusta el volum dels avisos sonors"
+      },
+      "captureSource": {
+        "title": "Capture Source",
+        "description": "What to transcribe: your microphone, the audio playing on this PC (e.g. the other person on a call), or both mixed together.",
+        "placeholder": "Capture source",
+        "options": {
+          "microphone": "Microphone",
+          "system": "System Audio",
+          "mixed": "Mixed (microphone + system audio)"
+        },
+        "error": "Couldn't change the capture source: {{error}}"
+      },
+      "systemAudioDevice": {
+        "title": "System Audio Device",
+        "description": "The output device whose audio is recorded. Pick the one your call or app plays through.",
+        "placeholder": "Select device...",
+        "loading": "Loading...",
+        "default": "Default",
+        "error": "Couldn't change the system audio device: {{error}}"
       }
     },
     "advanced": {

@@ -2483,8 +2483,6 @@ dependencies = [
 [[package]]
 name = "handy-recorder"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c63d4f4f9a5553899d3476e27bed670f165f888b51c07efadd55a69223f230b"
 dependencies = [
  "dasp_sample",
  "futures",

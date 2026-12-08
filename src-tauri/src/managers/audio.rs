@@ -9,7 +9,7 @@ use crate::audio_toolkit::{
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
 use crate::notices::NoticeCode;
-use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
+use crate::settings::{get_settings, write_settings, AppSettings, CaptureSource, VadBackend};
 use crate::utils;
 use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig, StartError};
 use log::{debug, error, info, trace, warn};
@@ -444,11 +444,17 @@ struct OpenMicrophone {
     /// Set when this recorder fails. Its own flag, so a failure handler that
     /// runs late can't mark a replacement recorder failed.
     failed: Arc<AtomicBool>,
+    /// Jarvis: `handy_recorder::mixed_system_failures()` before this recorder
+    /// opened. A Mixed recorder that loses its system audio keeps recording
+    /// the microphone (the take in progress is kept); when the count moves,
+    /// it is rebuilt before the next recording so system audio comes back.
+    mixed_failures_at_open: u64,
 }
 
 impl OpenMicrophone {
     fn needs_reopen(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+            || handy_recorder::mixed_system_failures() != self.mixed_failures_at_open
     }
 }
 
@@ -559,13 +565,28 @@ fn microphone_config(
 
 fn open_microphone(config: RecorderConfig) -> Result<OpenMicrophone, handy_recorder::Error> {
     let failed = Arc::new(AtomicBool::new(false));
+    let mixed_failures_at_open = handy_recorder::mixed_system_failures();
     let recorder = Recorder::open_with_failure_handler(config, {
         let failed = Arc::clone(&failed);
         // handy-recorder logs the failure. The stream is rebuilt on the next
         // start; a recording in progress keeps the audio captured before it.
         move |_| failed.store(true, Ordering::Release)
     })?;
-    Ok(OpenMicrophone { recorder, failed })
+    Ok(OpenMicrophone {
+        recorder,
+        failed,
+        mixed_failures_at_open,
+    })
+}
+
+/// Jarvis: the recorder device ID for loopback capture of an output device
+/// (by name; `None` = the default output device).
+fn loopback_device_id(output_device: Option<&str>) -> String {
+    format!(
+        "{}{}",
+        handy_recorder::LOOPBACK_PREFIX,
+        output_device.unwrap_or_default()
+    )
 }
 
 /// Opens with the selected channel, or averages all channels if the device
@@ -704,9 +725,14 @@ impl AudioRecordingManager {
             last_input_silent: Arc::new(AtomicBool::new(false)),
         };
 
-        // Always-on?  Open immediately.
+        // Always-on?  Open immediately. Jarvis: a device that won't open (say
+        // a saved System Audio output that was unplugged) must not stop the
+        // app from starting; each recording retries the open and reports the
+        // error, and the user can pick another device in settings.
         if matches!(mode, MicrophoneMode::AlwaysOn) {
-            manager.start_microphone_stream()?;
+            if let Err(e) = manager.start_microphone_stream() {
+                error!("Couldn't open the capture device at startup: {e:#}");
+            }
         }
 
         Ok(manager)
@@ -738,6 +764,36 @@ impl AudioRecordingManager {
 
     pub fn invalidate_device_cache(&self) {
         *self.cached_device.lock().unwrap() = None;
+    }
+
+    /// Jarvis: the device the capture source records from. System audio is
+    /// an output device opened for loopback through the vendored
+    /// handy-recorder's `LOOPBACK_PREFIX`; Mixed is the microphone plus that
+    /// loopback, summed by the recorder (`mixed_device_id`); the microphone
+    /// resolves as upstream does.
+    fn resolve_capture_device(&self, settings: &AppSettings) -> MicrophoneResolution {
+        let output = settings.selected_system_audio_device.as_deref();
+        match settings.capture_source {
+            CaptureSource::Microphone => self.resolve_microphone_device(settings),
+            CaptureSource::System => MicrophoneResolution {
+                device: Some(loopback_device_id(output)),
+                from_cache: false,
+                unavailable_selected_microphone: None,
+            },
+            // The microphone resolves exactly as in Microphone mode (cache,
+            // clamshell, unavailable-selection fallback); the recorder then
+            // mixes it with the output's loopback.
+            CaptureSource::Mixed => {
+                let mic = self.resolve_microphone_device(settings);
+                MicrophoneResolution {
+                    device: Some(handy_recorder::mixed_device_id(
+                        mic.device.as_deref(),
+                        output,
+                    )),
+                    ..mic
+                }
+            }
+        }
     }
 
     fn resolve_microphone_device(&self, settings: &AppSettings) -> MicrophoneResolution {
@@ -836,8 +892,12 @@ impl AudioRecordingManager {
             // try_start_recording, preventing a race where the stream is closed
             // under an active recording.
             let state = rm.state.lock().unwrap();
+            // Jarvis: also re-check the mode (lock order state -> mode), so a
+            // close scheduled while a switch to always-on was under way can't
+            // close the always-on stream.
             if rm.close_generation.load(Ordering::SeqCst) == gen
                 && matches!(*state, RecordingState::Idle)
+                && matches!(*rm.mode.lock().unwrap(), MicrophoneMode::OnDemand)
             {
                 // stop_microphone_stream does not acquire the state lock,
                 // so holding it here is safe (no deadlock).
@@ -910,6 +970,10 @@ impl AudioRecordingManager {
     pub fn apply_mute(&self) {
         let settings = get_settings(&self.app_handle);
         if !settings.mute_while_recording {
+            return;
+        }
+        // Jarvis: muting the output would silence the audio being recorded.
+        if settings.capture_source != CaptureSource::Microphone {
             return;
         }
 
@@ -1007,8 +1071,12 @@ impl AudioRecordingManager {
         // input devices at all fails inside open() with `DeviceUnavailable`.
         let settings = get_settings(&self.app_handle);
         let resolve_started = Instant::now();
-        let mut resolution = self.resolve_microphone_device(&settings);
+        let mut resolution = self.resolve_capture_device(&settings);
         let resolve_elapsed = resolve_started.elapsed();
+        // Jarvis: System (an output's loopback) and Mixed (the microphone
+        // summed with it) come from the recorder as mono; the microphone
+        // channel and headset options don't apply.
+        let loopback = settings.capture_source != CaptureSource::Microphone;
 
         // Ensure VAD is loaded if it wasn't for whatever reason; its frame
         // size is the chunk size.
@@ -1016,8 +1084,12 @@ impl AudioRecordingManager {
         let frames_per_chunk = self.vad_frame_samples()?;
         let vad_elapsed = vad_started.elapsed();
 
-        let channel = *self.selected_channel.lock().unwrap();
-        let take_headset = self.airpods_mode.load(Ordering::Acquire);
+        let channel = if loopback {
+            None
+        } else {
+            *self.selected_channel.lock().unwrap()
+        };
+        let take_headset = !loopback && self.airpods_mode.load(Ordering::Acquire);
         let open_started = Instant::now();
         let microphone = match open_microphone_on_channel(
             resolution.device.clone(),
@@ -1031,7 +1103,7 @@ impl AudioRecordingManager {
                 // surfacing the error.
                 warn!("Recorder open failed ({first_err}); re-resolving device and retrying once");
                 self.invalidate_device_cache();
-                resolution = self.resolve_microphone_device(&settings);
+                resolution = self.resolve_capture_device(&settings);
                 open_microphone_on_channel(
                     resolution.device.clone(),
                     channel,
@@ -1141,26 +1213,63 @@ impl AudioRecordingManager {
         }
     }
 
+    /// Jarvis: the on-demand close after a recording ends. The caller holds
+    /// the state lock (`state`), so this can't interleave with update_mode
+    /// (which may publish always-on) or a new recording's start; nothing is
+    /// closed unless the manager is idle and still on-demand. (Upstream read
+    /// the mode and closed after releasing the lock.)
+    fn close_after_recording(&self, state: &RecordingState) {
+        if matches!(state, RecordingState::Idle)
+            && matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand)
+        {
+            if get_settings(&self.app_handle).lazy_stream_close {
+                self.schedule_lazy_close();
+            } else {
+                // Doesn't take the state lock (as in the idle-close timer).
+                self.stop_microphone_stream();
+            }
+        }
+    }
+
     /* ---------- mode switching --------------------------------------------- */
 
     pub fn update_mode(&self, new_mode: MicrophoneMode) -> Result<(), anyhow::Error> {
+        // Jarvis: the whole transition runs under the state lock (order
+        // state -> mode, as in the idle-close timer and recording start), so a
+        // pending idle close can't pass its checks and then close the stream
+        // of a just-published always-on mode, and the stream is only (re)opened
+        // while idle: start_microphone_stream may rebuild a degraded recorder,
+        // which would discard a recording in progress. While recording, the
+        // open stream stays open (the stop path only closes it in on-demand).
+        let state = self.state.lock().unwrap();
+        let idle = matches!(*state, RecordingState::Idle);
         let cur_mode = self.mode.lock().unwrap().clone();
 
         match (cur_mode, &new_mode) {
             (MicrophoneMode::AlwaysOn, MicrophoneMode::OnDemand) => {
-                if matches!(*self.state.lock().unwrap(), RecordingState::Idle) {
+                if idle {
                     self.close_generation.fetch_add(1, Ordering::SeqCst);
                     self.stop_microphone_stream();
                 }
             }
             (MicrophoneMode::OnDemand, MicrophoneMode::AlwaysOn) => {
                 self.close_generation.fetch_add(1, Ordering::SeqCst);
-                self.start_microphone_stream()?;
+                if idle {
+                    self.start_microphone_stream()?;
+                }
+            }
+            // An always-on stream that failed to open (at startup, say) gets
+            // another try.
+            (MicrophoneMode::AlwaysOn, MicrophoneMode::AlwaysOn) => {
+                if idle && !*self.is_open.lock().unwrap() {
+                    self.start_microphone_stream()?;
+                }
             }
             _ => {}
         }
 
         *self.mode.lock().unwrap() = new_mode;
+        drop(state);
         Ok(())
     }
 
@@ -1295,16 +1404,69 @@ impl AudioRecordingManager {
         Ok(())
     }
 
-    pub fn update_selected_device(&self) -> Result<(), anyhow::Error> {
-        // Device settings changed; re-enumerate the device and restart capture.
-        self.invalidate_device_cache();
-        let was_open = *self.is_open.lock().unwrap();
-        if was_open {
-            self.close_generation.fetch_add(1, Ordering::SeqCst);
-            self.stop_microphone_stream();
-            self.start_microphone_stream()?;
+    /// Jarvis: changes the device settings a recording opens with — the
+    /// microphone, the capture source, the system audio device (`change` edits
+    /// them; replaces upstream's `update_selected_device`). Refused while
+    /// recording, as `update_selected_channel` is: reopening an active capture
+    /// would discard its samples. An open recorder (or any always-on one)
+    /// reopens on the new device; if that fails, the previous settings are
+    /// written back and reopened, so
+    /// the settings, the UI and the next recording keep agreeing. In on-demand
+    /// mode the reopen cancels a pending idle close, so one is scheduled again.
+    pub fn update_capture_settings(
+        &self,
+        change: impl FnOnce(&mut AppSettings),
+    ) -> Result<(), anyhow::Error> {
+        // Serialize against recording start/stop.
+        let state = self.state.lock().unwrap();
+        if !matches!(*state, RecordingState::Idle) {
+            return Err(anyhow::anyhow!(
+                "Cannot change the recording device while recording"
+            ));
         }
-        Ok(())
+
+        let mut settings = get_settings(&self.app_handle);
+        let previous = (
+            settings.selected_microphone.clone(),
+            settings.capture_source,
+            settings.selected_system_audio_device.clone(),
+        );
+        change(&mut settings);
+        write_settings(&self.app_handle, settings);
+        self.invalidate_device_cache();
+
+        // A closed on-demand recorder opens on the new device at the next
+        // recording. Always-on opens it now, also when its stream isn't open
+        // because the previous device failed (at startup, say).
+        let was_open = *self.is_open.lock().unwrap();
+        let always_on = matches!(*self.mode.lock().unwrap(), MicrophoneMode::AlwaysOn);
+        if !was_open && !always_on {
+            return Ok(());
+        }
+        self.close_generation.fetch_add(1, Ordering::SeqCst);
+        self.stop_microphone_stream();
+        let result = self.start_microphone_stream();
+        if result.is_err() {
+            let mut settings = get_settings(&self.app_handle);
+            (
+                settings.selected_microphone,
+                settings.capture_source,
+                settings.selected_system_audio_device,
+            ) = previous;
+            write_settings(&self.app_handle, settings);
+            self.invalidate_device_cache();
+            if let Err(e) = self.start_microphone_stream() {
+                warn!("Could not reopen the previous recording device: {e}");
+            }
+        }
+        // stop_microphone_stream invalidated any pending idle close; keep the
+        // on-demand policy instead of leaving the device open for good.
+        if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand)
+            && *self.is_open.lock().unwrap()
+        {
+            self.schedule_lazy_close();
+        }
+        result
     }
 
     pub fn update_selected_channel(
@@ -1431,15 +1593,11 @@ impl AudioRecordingManager {
                 };
 
                 *self.is_recording.lock().unwrap() = false;
-                self.set_state(&mut self.state.lock().unwrap(), RecordingState::Idle);
-
-                // In on-demand mode, close the mic (lazily if the setting is enabled)
-                if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
-                    if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
-                    } else {
-                        self.stop_microphone_stream();
-                    }
+                {
+                    let mut state = self.state.lock().unwrap();
+                    self.set_state(&mut state, RecordingState::Idle);
+                    // In on-demand mode, close the mic (lazily if the setting is enabled)
+                    self.close_after_recording(&state);
                 }
 
                 if self.was_cancelled_since(cancel_generation) {
@@ -1488,13 +1646,7 @@ impl AudioRecordingManager {
                 *self.is_recording.lock().unwrap() = false;
 
                 // In on-demand mode, close the mic (lazily if the setting is enabled)
-                if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
-                    if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
-                    } else {
-                        self.stop_microphone_stream();
-                    }
-                }
+                self.close_after_recording(&self.state.lock().unwrap());
             }
             RecordingState::Stopping => {
                 debug!("Cancellation requested while recording is stopping");
@@ -1507,6 +1659,16 @@ impl AudioRecordingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_device_id_uses_the_recorder_prefix() {
+        assert_eq!(loopback_device_id(None), "loopback:");
+        assert_eq!(
+            loopback_device_id(Some("Speakers (Realtek(R) Audio)")),
+            "loopback:Speakers (Realtek(R) Audio)"
+        );
+        assert!(loopback_device_id(Some("x")).starts_with(handy_recorder::LOOPBACK_PREFIX));
+    }
 
     // Read only, so running the tests never mutes anything.
     #[cfg(target_os = "macos")]

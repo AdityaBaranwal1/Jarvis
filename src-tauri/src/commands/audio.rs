@@ -1,7 +1,7 @@
 use crate::audio_feedback;
 use crate::audio_toolkit::audio::list_output_devices;
 use crate::managers::audio::{AudioRecordingManager, MicrophoneMode};
-use crate::settings::{get_settings, write_settings};
+use crate::settings::{get_settings, write_settings, CaptureSource};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -170,11 +170,6 @@ pub fn open_microphone_privacy_settings() -> Result<(), String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn update_microphone_mode(app: AppHandle, always_on: bool) -> Result<(), String> {
-    // Update settings (fast, stays inline)
-    let mut settings = get_settings(&app);
-    settings.always_on_microphone = always_on;
-    write_settings(&app, settings);
-
     // Update the audio manager mode. update_mode can stop/start the cpal stream
     // (blocking CoreAudio) and takes the manager std mutexes — run it on a
     // blocking thread, NOT inline on the webview/main run loop (a slow device
@@ -189,7 +184,15 @@ pub async fn update_microphone_mode(app: AppHandle, always_on: bool) -> Result<(
     tokio::task::spawn_blocking(move || rm.update_mode(new_mode))
         .await
         .map_err(|e| format!("audio task join failed: {}", e))?
-        .map_err(|e| format!("Failed to update microphone mode: {}", e))
+        .map_err(|e| format!("Failed to update microphone mode: {}", e))?;
+
+    // Jarvis: persisted only once the switch worked (update_mode leaves the
+    // mode unchanged when the always-on stream can't open), so a failed
+    // always-on isn't stored as on and applied at the next launch.
+    let mut settings = get_settings(&app);
+    settings.always_on_microphone = always_on;
+    write_settings(&app, settings);
+    Ok(())
 }
 
 #[tauri::command]
@@ -234,22 +237,23 @@ pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn set_selected_microphone(app: AppHandle, device_name: String) -> Result<(), String> {
-    let mut settings = get_settings(&app);
-    settings.selected_microphone = if device_name == "default" {
-        None
-    } else {
-        Some(device_name)
-    };
-    write_settings(&app, settings);
+    let device = (device_name != "default").then_some(device_name);
 
-    // Update the audio manager to use the new device. update_selected_device
-    // can restart the cpal stream (blocking CoreAudio) — run it on a blocking
-    // thread, not inline on the webview/main run loop.
+    // Update the audio manager to use the new device. Reopening can restart
+    // the cpal stream (blocking CoreAudio) — run it on a blocking thread, not
+    // inline on the webview/main run loop. Jarvis: through
+    // update_capture_settings, so a change is refused while recording (the
+    // reopen would discard the recording) and only kept if it reopens.
     let rm = app.state::<Arc<AudioRecordingManager>>().inner().clone();
-    tokio::task::spawn_blocking(move || rm.update_selected_device())
-        .await
-        .map_err(|e| format!("audio task join failed: {}", e))?
-        .map_err(|e| format!("Failed to update selected device: {}", e))
+    tokio::task::spawn_blocking(move || {
+        rm.update_capture_settings(|s| s.selected_microphone = device)
+    })
+    .await
+    .map_err(|e| format!("audio task join failed: {}", e))?
+    .map_err(|e| {
+        warn!("Couldn't change the microphone: {e:#}");
+        format!("Failed to update selected device: {}", e)
+    })
 }
 
 #[tauri::command]
@@ -307,6 +311,87 @@ pub fn get_selected_output_device(app: AppHandle) -> Result<String, String> {
     Ok(settings
         .selected_output_device
         .unwrap_or_else(|| "default".to_string()))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_available_system_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    // System (loopback) audio is captured from *output* endpoints: WASAPI
+    // loopback on Windows, the output's monitor source on PulseAudio/PipeWire.
+    // Listed by the recorder's own backend (not the feedback-sound ALSA host on
+    // Linux), so a picked name is one the recorder can resolve. cpal device
+    // enumeration can stall — run it off the webview/main run loop.
+    tokio::task::spawn_blocking(|| {
+        let names = handy_recorder::list_loopback_devices()
+            .map_err(|e| format!("Failed to list output devices: {}", e))?;
+
+        let mut result = vec![AudioDevice {
+            index: "default".to_string(),
+            name: "Default".to_string(),
+            is_default: true,
+        }];
+
+        result.extend(names.into_iter().map(|name| AudioDevice {
+            index: name.clone(),
+            name,
+            is_default: false,
+        }));
+
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("audio task join failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_selected_system_audio_device(app: AppHandle) -> Result<String, String> {
+    let settings = get_settings(&app);
+    Ok(settings
+        .selected_system_audio_device
+        .unwrap_or_else(|| "default".to_string()))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_selected_system_audio_device(
+    app: AppHandle,
+    device_name: String,
+) -> Result<(), String> {
+    let device = (device_name != "default").then_some(device_name);
+    // Refused while recording; the reopen runs off the main run loop and the
+    // setting only sticks if it succeeds (see update_capture_settings).
+    let rm = app.state::<Arc<AudioRecordingManager>>().inner().clone();
+    tokio::task::spawn_blocking(move || {
+        rm.update_capture_settings(|s| s.selected_system_audio_device = device)
+    })
+    .await
+    .map_err(|e| format!("audio task join failed: {e}"))?
+    .map_err(|e| {
+        // The UI says what failed; it only needs the reason.
+        warn!("Couldn't change the system audio device: {e:#}");
+        format!("{e:#}")
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_capture_source(app: AppHandle) -> Result<CaptureSource, String> {
+    Ok(get_settings(&app).capture_source)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_capture_source(app: AppHandle, source: CaptureSource) -> Result<(), String> {
+    // As set_selected_system_audio_device.
+    let rm = app.state::<Arc<AudioRecordingManager>>().inner().clone();
+    tokio::task::spawn_blocking(move || rm.update_capture_settings(|s| s.capture_source = source))
+        .await
+        .map_err(|e| format!("audio task join failed: {e}"))?
+        .map_err(|e| {
+            warn!("Couldn't change the capture source: {e:#}");
+            format!("{e:#}")
+        })
 }
 
 #[tauri::command]

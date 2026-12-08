@@ -9,7 +9,9 @@ use crate::managers::transcription::policy::{live_decode, LiveDecode, ModelTrait
 use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::{Transcription, TranscriptionManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
-use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
+use crate::settings::{
+    get_settings, AppSettings, CaptureSource, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID,
+};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
@@ -703,10 +705,20 @@ impl ShortcutAction for TranscribeAction {
             tm.cancel_stream();
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
+                // Jarvis: when the output is (also) being recorded, the missing
+                // device may be that output, not a microphone; the generic
+                // title plus the detail names it.
+                let code = match recording_notice_code(&err) {
+                    NoticeCode::NoMicrophone
+                        if get_settings(app).capture_source != CaptureSource::Microphone =>
+                    {
+                        NoticeCode::RecordingFailed
+                    }
+                    code => code,
+                };
                 notices::raise(
                     app,
-                    Notice::new(recording_notice_code(&err), NoticeSource::Dictation)
-                        .with_detail(format!("{err:#}")),
+                    Notice::new(code, NoticeSource::Dictation).with_detail(format!("{err:#}")),
                 );
             }
         }

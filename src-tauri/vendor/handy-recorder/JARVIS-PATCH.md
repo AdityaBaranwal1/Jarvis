@@ -1,0 +1,74 @@
+# Jarvis patch of handy-recorder 0.1.2
+
+Upstream: crates.io `handy-recorder` 0.1.2 (the version Handy v0.10.3 uses), copied unchanged
+except for the files below (`.cargo_vcs_info.json`, `.cargo-ok` and `Cargo.lock` left out).
+Wired in with `[patch.crates-io]` in `src-tauri/Cargo.toml`.
+
+Why: Jarvis's Capture Source setting records what an output device plays (System Audio), or
+the microphone and that together (Mixed). Handy 0.7.x recorded through its own `recorder.rs`,
+which Jarvis extended with loopback; Handy 0.10 moved recording into this crate, which only
+opens input devices.
+
+What changed (every hunk is marked `Jarvis patch`):
+
+- `src/lib.rs`: `LOOPBACK_PREFIX` (`"loopback:<output name>"`), `MIXED_PREFIX` +
+  `mixed_device_id(mic, output)` (`"mixed:<mic id>\x1f<output name>"`) and
+  `split_mixed_spec`; `mixed_system_failures()`; exports `list_loopback_devices`.
+- `src/device.rs`: `list_loopback_devices()` — the output device names, from the recorder's
+  own backend (`CpalBackend::output_device_names`), so a name the app offers is one
+  `open_loopback` / `monitor_source_id` resolve (on Linux the app's feedback-sound host is
+  ALSA, whose names differ from PulseAudio's).
+- `src/backend/cpal/mod.rs`:
+  - `open_device` routes a mixed ID to `mixed::open` (opening the microphone and the loopback
+    through `open_device` itself; if the loopback can't be opened it returns the microphone
+    alone and counts a system failure), and a loopback ID to `open_loopback`, or on
+    PulseAudio/PipeWire to the output's monitor source (`monitor_source_id`: `<sink>.monitor`,
+    else the "Monitor of <sink>" source). Other hosts off Windows and macOS (ALSA, JACK) get
+    `DeviceNotAvailable`: an input stream on an output device there opens its capture side,
+    i.e. a microphone, not what it plays.
+  - `open_loopback` opens an output device at its default output format. CPAL builds an input
+    stream on an output device as a WASAPI loopback stream (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
+    The default output resolves to its concrete endpoint (cpal's virtual default is
+    invalidated when the user switches outputs). The sample-format mapping moved into
+    `map_sample_format` so both paths share it.
+  - `CpalOpenDevice::loopback` / `CpalStream::_keepalive`: on Windows a loopback device also
+    gets a silent render stream (`silent_output_on`, split out of the macOS headset code's
+    `silent_output`). WASAPI loopback delivers no packets while nothing plays, which the
+    watchdog (5 s stall / 10 s no audio) would take for a dead device; rendering silence keeps
+    packets of silence coming. Loopback streams go through 0.1.2's
+    `wasapi::build_with_headroom` like microphones (500 ms buffer, default-buffer fallback).
+- `src/backend/cpal/mixed.rs` (new): the Mixed device. The microphone is the clock: each
+  microphone callback emits its own span plus whatever system audio arrived (silence if none),
+  both upsampled (linear) to the higher of the two rates; system audio at -6 dB, the sum
+  soft-clipped. System audio crosses threads through an `rtrb` queue; what is queued beyond the
+  current microphone block's own span is lag, trimmed back to 40 ms when it exceeds 150 ms
+  (clock drift, late start), and the queue is re-primed to 40 ms after running dry. A system
+  audio stream that fails to start, or fails later, leaves the recording running on the
+  microphone (`NoStream` stands in for one that never started): its error callback only
+  sets atomics (failed flag, xrun count, and the process-wide `mixed_system_failures` counter
+  the app watches to rebuild the recorder before its next recording), reported from the
+  watchdog thread; the microphone owns the engine's error callback. Once failed, the system
+  stream's audio is dropped on both sides even if it keeps arriving: PulseAudio moves a removed
+  source's streams to another source, often the microphone, which would otherwise be mixed in
+  twice (an echo). No allocation, locks or
+  logging in any audio-thread callback. Unit tests at the bottom of the file.
+
+Known limits / next steps:
+
+- Endpoint loopback also records Jarvis's own start chime. Windows process loopback
+  (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, excluding our PID; `wasapi` crate, MIT,
+  build >= 20348) would exclude it, deliver silence natively and follow default-device and
+  Bluetooth hands-free switches.
+- No echo cancellation: with speakers (not headphones) the microphone also hears the system
+  audio. `sonora` (BSD-3, pure-Rust WebRTC AEC3) with the loopback as reference would fix it.
+- Mixed averages the microphone's channels (the channel selection doesn't apply).
+- If the Windows keep-alive render stream can't be started (logged as a warning), a System
+  recording made while nothing plays can still hit the watchdog; Mixed is unaffected (the
+  microphone drives it).
+- cpal 0.19 drops implicit loopback from `build_input_stream`; move `open_loopback` to its
+  explicit loopback API when handy-cpal updates.
+
+To update: copy the new crates.io version here (e.g. from
+`~/.cargo/registry/src/*/handy-recorder-X.Y.Z`), re-apply the hunks above (the diff between
+this directory and the pristine crate) and `mixed.rs`, bump the version in this file, and run
+`cargo test -p handy-recorder` from `src-tauri`.
