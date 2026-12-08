@@ -535,6 +535,26 @@ impl ShortcutAction for TranscribeAction {
         });
         let kickoff_elapsed = kickoff_started.elapsed();
 
+        // Jarvis: pre-warm the post-processing connection while recording, so
+        // the TCP + TLS handshake is done before the transcript is ready
+        // (~150-250 ms saved on the LLM call).
+        if self.post_process {
+            let settings_for_warmup = get_settings(app);
+            if settings_for_warmup.post_process_enabled {
+                if let Some(provider) = settings_for_warmup.active_post_process_provider().cloned()
+                {
+                    let api_key = settings_for_warmup
+                        .post_process_api_keys
+                        .get(&provider.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    tauri::async_runtime::spawn(async move {
+                        crate::llm_client::prewarm_connection(&provider, &api_key).await;
+                    });
+                }
+            }
+        }
+
         // Don't open the mic if nothing can transcribe the recording. A load
         // started above reports its own failure; one already running doesn't.
         if !tm.is_model_loaded() {

@@ -648,6 +648,44 @@ async fn send_anthropic_message(
     Ok(message.into_text())
 }
 
+/// Jarvis: open the connection to the post-processing provider while the user
+/// is still speaking, so the TCP + TLS handshake is done before the transcript
+/// is ready. Goes through the shared pool, which the chat request then reuses
+/// (idle timeout 30 s). Best effort: every error is ignored.
+pub async fn prewarm_connection(provider: &PostProcessProvider, api_key: &str) {
+    if !provider.base_url.starts_with("http") {
+        return;
+    }
+    let base_url = provider.base_url.trim_end_matches('/');
+    let url = format!("{}/models", base_url);
+    let Ok(client) = create_client(provider, api_key) else {
+        return;
+    };
+    if let Ok(response) = client
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        drain_for_reuse(response).await;
+    }
+    debug!(
+        "Post-processing connection pre-warmed: {}",
+        sanitized_url_for_log(&url)
+    );
+}
+
+/// Jarvis: an HTTP/1.x connection goes back to the pool only once its response
+/// body has been read, so a warm-up that drops the response unread would close
+/// the very connection it opened (local servers such as LM Studio or Ollama
+/// speak HTTP/1.1). HTTP/2 keeps the connection either way, and the body (a
+/// model list, large on aggregators) is skipped there.
+pub(crate) async fn drain_for_reuse(response: reqwest::Response) {
+    if response.version() <= reqwest::Version::HTTP_11 {
+        let _ = response.bytes().await;
+    }
+}
+
 /// Fetch available models from an OpenAI-compatible API
 /// Returns a list of model IDs
 pub async fn fetch_models(
