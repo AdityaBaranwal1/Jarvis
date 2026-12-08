@@ -1469,11 +1469,21 @@ fn self_update_possible() -> bool {
 /// `HANDY_DISABLE_UPDATER` is set — e.g. by the Nix package, since self-update
 /// can't work against an immutable /nix/store install — or when this build
 /// cannot install its own update (see `linux_self_update_possible`).
+///
+/// Jarvis: always forced off. This fork ships no updater plugin and no update
+/// endpoint (upstream's would install Handy over Jarvis); updates are a manual
+/// reinstall. Keeping upstream's switch instead of deleting the update code
+/// keeps future upstream merges small.
+pub const JARVIS_UPDATER_REMOVED: bool = true;
+
 pub fn update_checks_forced_disabled() -> bool {
     use std::sync::OnceLock;
     static IS_UPDATER_DISABLED: OnceLock<bool> = OnceLock::new();
-    *IS_UPDATER_DISABLED
-        .get_or_init(|| utils::env_flag_enabled("HANDY_DISABLE_UPDATER") || !self_update_possible())
+    *IS_UPDATER_DISABLED.get_or_init(|| {
+        JARVIS_UPDATER_REMOVED
+            || utils::env_flag_enabled("HANDY_DISABLE_UPDATER")
+            || !self_update_possible()
+    })
 }
 
 /// Effective updater state: the user's stored preference, overridden to `false`
