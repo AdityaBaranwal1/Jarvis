@@ -16,6 +16,7 @@ use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
+use crate::remote_stt;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
@@ -979,7 +980,7 @@ impl TranscriptionManager {
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.complete(Instant::now(), audio, None)?.text)
+        Ok(self.complete(Instant::now(), audio, None, None)?.text)
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
@@ -987,16 +988,99 @@ impl TranscriptionManager {
     pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live)
+        self.complete(started, samples, live, None)
+    }
+
+    /// Jarvis: transcribe a recording on the remote OpenAI-compatible server
+    /// when remote transcription is configured, falling back to the local
+    /// model (`transcribe_recording`) on any error. In remote mode recording
+    /// starts no live decode and loads no local model, so the fallback loads
+    /// it here and runs a batch decode.
+    ///
+    /// `is_cancelled` is polled while the server works: a cancel ends the wait
+    /// at once (the request is dropped) and never starts the local fallback.
+    pub async fn transcribe_recording_auto(
+        &self,
+        samples: Vec<f32>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Transcription> {
+        let settings = get_settings(&self.app_handle);
+        if samples.is_empty() || !remote_stt::is_configured(&settings) || self.is_streaming() {
+            // A recording started in remote mode loaded no model; if remote
+            // was switched off meanwhile, start loading it now. Upstream's
+            // local path is untouched when a model is loaded.
+            if !samples.is_empty()
+                && !self.is_streaming()
+                && !settings.selected_model.is_empty()
+                && !self.is_model_loaded()
+            {
+                self.initiate_model_load(true);
+            }
+            return self.transcribe_recording(samples);
+        }
+        let started = Instant::now();
+        let audio_secs = samples.len() as f64 / 16_000.0;
+        // Taken before the remote attempt, so a cancel that lands any time
+        // after it (even between the failure check below and the local batch
+        // run) also stops the local fallback.
+        let mark = self.engine.cancel_mark();
+        let remote = crate::actions::complete_unless_cancelled(
+            remote_stt::transcribe(&settings, &samples),
+            &is_cancelled,
+        )
+        .await;
+        match remote {
+            None => {
+                info!(
+                    "Remote transcription cancelled after {}ms",
+                    started.elapsed().as_millis()
+                );
+                Err(anyhow::anyhow!("Remote transcription cancelled"))
+            }
+            Some(Ok(raw)) => {
+                let (text, language) = finish_remote_text(raw, &settings);
+                info!(
+                    "Remote transcription completed in {}ms ({:.1}s of audio)",
+                    started.elapsed().as_millis(),
+                    audio_secs
+                );
+                Ok(Transcription {
+                    text,
+                    language: Some(language),
+                })
+            }
+            Some(Err(e)) => {
+                if is_cancelled() {
+                    return Err(anyhow::anyhow!(
+                        "Remote transcription failed ({e}) and the recording was cancelled"
+                    ));
+                }
+                warn!(
+                    "Remote transcription failed after {}ms ({}); falling back to the local model",
+                    started.elapsed().as_millis(),
+                    e
+                );
+                if !settings.selected_model.is_empty() {
+                    self.initiate_model_load(true);
+                }
+                // As transcribe_recording, under the mark from before the
+                // remote attempt.
+                let live = self.finalize_live(samples.len())?;
+                self.complete(Instant::now(), samples, live, Some(mark))
+            }
+        }
     }
 
     /// The final text of one transcription, from its live result or else a
-    /// batch run of `audio`. Every transcription finishes here.
+    /// batch run of `audio`. Every transcription finishes here. Jarvis: `mark`
+    /// is a cancel mark taken earlier (see `transcribe_recording_auto`);
+    /// `None` takes one at the batch run, as upstream does.
     fn complete(
         &self,
         started: Instant,
         audio: Vec<f32>,
         live: Option<RunOutcome>,
+        mark: Option<CancelMark>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1018,7 +1102,7 @@ impl TranscriptionManager {
 
         let outcome = match live {
             Some(outcome) => outcome,
-            None => self.decode_batch(audio)?,
+            None => self.decode_batch(audio, mark)?,
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
@@ -1061,10 +1145,11 @@ impl TranscriptionManager {
 
     /// Decode a whole clip with the loaded model, loading it first if a load
     /// is under way.
-    fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
+    fn decode_batch(&self, audio: Vec<f32>, mark: Option<CancelMark>) -> Result<RunOutcome> {
         // A cancel from here on (during the model-load wait or chunk planning
-        // included) stops every run of this transcription.
-        let mark = self.engine.cancel_mark();
+        // included) stops every run of this transcription. Jarvis: or from the
+        // caller's earlier mark, when it passes one.
+        let mark = mark.unwrap_or_else(|| self.engine.cancel_mark());
         self.touch_activity();
         let batch = self.batch_context(&audio)?;
         self.transcribe_cpp(mark, batch, audio)
@@ -1256,6 +1341,44 @@ struct RunOutcome {
     text: String,
     /// The language the model itself detected, if it reported one.
     model_detected_language: Option<String>,
+}
+
+/// Jarvis: the remote server's text through the same post-processing as a
+/// local run (Chinese script, custom words, fillers, normalization). The
+/// language is the selected one (`remote_stt` sends it to the server), or
+/// else the server's choice; a translation is English output from an
+/// undetermined spoken language (the translations endpoint takes none).
+fn finish_remote_text(raw: String, settings: &AppSettings) -> (String, LanguageDecision) {
+    let selected = settings.selected_language.trim();
+    let (evidence, language) = if settings.translate_to_english {
+        (
+            OutputLanguageEvidence::TranslatedToEnglish,
+            LanguageDecision {
+                language: None,
+                source: LanguageSource::Model,
+            },
+        )
+    } else if remote_stt::request_language(settings).is_none() {
+        (
+            OutputLanguageEvidence::Unknown,
+            LanguageDecision {
+                language: None,
+                source: LanguageSource::Model,
+            },
+        )
+    } else {
+        (
+            OutputLanguageEvidence::UserSelected(selected.to_string()),
+            LanguageDecision {
+                language: Some(selected.to_string()),
+                source: LanguageSource::Selected,
+            },
+        )
+    };
+    // The server gets no vocabulary, so fuzzy custom-word correction applies;
+    // no model language list, so text-based detection is unconstrained.
+    let text = post_process_transcription_text(raw, settings, false, &evidence, &[]);
+    (text, language)
 }
 
 /// One transcription's final text: its output language resolved, then
@@ -2084,6 +2207,50 @@ mod tests {
 
             assert_eq!(result, "学校に行きます", "{evidence:?}");
         }
+    }
+
+    #[test]
+    fn remote_text_gets_local_post_processing() {
+        let settings = AppSettings {
+            custom_words: vec!["Jarvis".to_string()],
+            selected_language: "en".to_string(),
+            ..Default::default()
+        };
+        let (text, language) = finish_remote_text("hello jarviss".to_string(), &settings);
+        assert_eq!(text, "hello Jarvis");
+        assert_eq!(language.language.as_deref(), Some("en"));
+        assert_eq!(language.source, LanguageSource::Selected);
+
+        // Wordless output is dropped, as for local runs.
+        let (text, _) = finish_remote_text(".".to_string(), &settings);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn remote_text_in_auto_mode_leaves_the_language_to_the_server() {
+        let settings = AppSettings {
+            selected_language: "auto".to_string(),
+            ..Default::default()
+        };
+        let (text, language) = finish_remote_text("Hello world.".to_string(), &settings);
+        assert_eq!(text, "Hello world.");
+        assert_eq!(language.language, None);
+        assert_eq!(language.source, LanguageSource::Model);
+    }
+
+    #[test]
+    fn remote_translation_does_not_claim_the_selected_language() {
+        // The translations endpoint takes no language: the spoken one is the
+        // server's guess, and the text is English.
+        let settings = AppSettings {
+            selected_language: "de".to_string(),
+            translate_to_english: true,
+            ..Default::default()
+        };
+        let (text, language) = finish_remote_text("Good morning.".to_string(), &settings);
+        assert_eq!(text, "Good morning.");
+        assert_eq!(language.language, None);
+        assert_eq!(language.source, LanguageSource::Model);
     }
 
     #[test]

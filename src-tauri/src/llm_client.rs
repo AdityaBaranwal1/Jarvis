@@ -237,7 +237,7 @@ impl ProviderClient {
 /// Whether the URL points at this machine. reqwest has no built-in proxy
 /// bypass for loopback, so a system proxy would otherwise capture requests to
 /// a local server.
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -360,7 +360,8 @@ fn sanitized_url(url: &reqwest::Url) -> String {
     url.to_string()
 }
 
-fn sanitized_url_for_log(url: &str) -> String {
+// Jarvis: also used for remote transcription's errors and settings dump.
+pub(crate) fn sanitized_url_for_log(url: &str) -> String {
     reqwest::Url::parse(url)
         .map(|url| sanitized_url(&url))
         // Do not echo an invalid URL: the parse failure might have been caused
