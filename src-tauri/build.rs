@@ -36,7 +36,96 @@ fn main() {
     // Must run after transcribe staging because that helper recreates transcribe-libs/.
     stage_vc_runtime_dlls();
 
-    tauri_build::build()
+    tauri_build::build();
+
+    // Jarvis: see the function.
+    copy_resources_beside_binary();
+}
+
+/// Jarvis: tauri-build before 2.7 copies the bundle resources to the third
+/// ancestor of OUT_DIR, assuming Cargo's old `target/<profile>/build/<pkg>-<hash>/out`
+/// layout. Cargo 1.100 nests OUT_DIR one level deeper
+/// (`target/<profile>/build/<pkg>/<hash>/out`), so they land in
+/// `target/<profile>/build/` instead of beside the binary, and `tauri dev` (or
+/// running the built binary directly) panics loading the tray icon. This hit
+/// every Jarvis/Handy version built with Cargo >= 1.100, old `main` included.
+/// Mirror tauri's resource mapping beside the binary: `resources/` on every
+/// platform, plus `transcribe-libs/` -> `.` on Windows (tauri.windows.conf.json).
+/// A no-op on the old layout; installers are unaffected (the bundler reads
+/// these directories directly).
+///
+/// The proper fix is tauri-build >= 2.7 (tauri-apps/tauri#15831), not taken
+/// yet because it also moves `tauri-utils`, which the app uses at runtime, off
+/// Handy v0.10.3's tested lockfile. Drop this once Handy's lockfile has it.
+fn copy_resources_beside_binary() {
+    use std::path::{Path, PathBuf};
+
+    /// Copies `src` into `dst`, skipping files that are already up to date (a
+    /// running dev binary keeps its DLLs locked). `required` = panic on a
+    /// failed copy; otherwise warn.
+    fn copy_dir(src: &Path, dst: &Path, required: bool) {
+        let fail = |what: String| {
+            if required {
+                panic!("{what}");
+            }
+            println!("cargo:warning={what}");
+        };
+        if let Err(e) = std::fs::create_dir_all(dst) {
+            return fail(format!("create {}: {e}", dst.display()));
+        }
+        let entries = match std::fs::read_dir(src) {
+            Ok(entries) => entries,
+            Err(e) => return fail(format!("read {}: {e}", src.display())),
+        };
+        for entry in entries.flatten() {
+            let (from, to) = (entry.path(), dst.join(entry.file_name()));
+            if from.is_dir() {
+                copy_dir(&from, &to, required);
+                continue;
+            }
+            let up_to_date = match (from.metadata(), to.metadata()) {
+                (Ok(f), Ok(t)) => {
+                    f.len() == t.len()
+                        && matches!((f.modified(), t.modified()), (Ok(fm), Ok(tm)) if tm >= fm)
+                }
+                _ => false,
+            };
+            if !up_to_date {
+                if let Err(e) = std::fs::copy(&from, &to) {
+                    fail(format!("copy {}: {e}", from.display()));
+                }
+            }
+        }
+    }
+
+    let (Ok(out_dir), Ok(profile)) = (std::env::var("OUT_DIR"), std::env::var("PROFILE")) else {
+        return;
+    };
+    let out_dir = PathBuf::from(out_dir);
+    // Where tauri-build < 2.7 put them, and the profile dir the binary is in.
+    let Some(tauri_dir) = out_dir.ancestors().nth(3) else {
+        return;
+    };
+    let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == profile.as_str()))
+    else {
+        return;
+    };
+    if profile_dir == tauri_dir {
+        return;
+    }
+
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let resources = manifest.join("resources");
+    println!("cargo:rerun-if-changed={}", resources.display());
+    copy_dir(&resources, &profile_dir.join("resources"), true);
+
+    let transcribe_libs = manifest.join("transcribe-libs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && transcribe_libs.is_dir()
+    {
+        copy_dir(&transcribe_libs, profile_dir, false);
+    }
 }
 
 /// Link clang's compiler runtime, which provides `__isPlatformVersionAtLeast`.
