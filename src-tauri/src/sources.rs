@@ -1089,16 +1089,32 @@ mod tests {
         // path; whether that garbles words is for real speech to show.)
         let late = only(&voice, span(0.5, 8.0));
         let echo = echo_of(&system, 0.3, 0.25);
+        // The echo's two paths (see `echo_of`), each of which the canceller
+        // may take out by a different amount.
+        let paths = [delayed(&system, 0.3, 0.25), delayed(&system, 0.325, 0.1)];
+        let echo_left_by_second = |cleaned: &[f32], voice: &[f32]| -> Vec<f32> {
+            (0..7)
+                .map(|k| {
+                    let range = span(0.5 + k as f64, 1.5 + k as f64);
+                    let paths = paths.each_ref().map(|p| &p[range.clone()]);
+                    echo_left_db(
+                        &cleaned[range.clone()],
+                        &voice[range.clone()],
+                        &paths,
+                        &echo[range],
+                    )
+                })
+                .collect()
+        };
+        // (The measure sees a path left in: here the reflection, -8 dB.)
+        let reflection_left = microphone(&[&late, &paths[1]]);
+        let left = echo_left_by_second(&reflection_left, &late);
+        assert!(left.iter().all(|&e| e > -10.0), "{left:?}");
         let mic = microphone(&[&echo, &late]);
         let cleaned = cancelled(&mic, &system);
         let lost = drops(&late, &cleaned, 0.5, 7.5, 1.0);
         let follows = echo_correlation(&cleaned, &late, &span(0.5, 7.5));
-        let echo_left: Vec<f32> = (0..7)
-            .map(|k| {
-                let range = span(0.5 + k as f64, 1.5 + k as f64);
-                echo_left_db(&cleaned[range.clone()], &late[range.clone()], &echo[range])
-            })
-            .collect();
+        let echo_left = echo_left_by_second(&cleaned, &late);
         println!(
             "late echo: voice down per second {lost:.1?}, follows it at {follows:.2}, echo left {echo_left:.1?} dB"
         );
@@ -1113,19 +1129,63 @@ mod tests {
         );
     }
 
-    /// How much of `echo` is left in `cleaned`, in dB, from the best fit of
-    /// `cleaned` as a mix of `voice` and `echo` (0 dB: all of it).
-    fn echo_left_db(cleaned: &[f32], voice: &[f32], echo: &[f32]) -> f32 {
+    /// `audio` `seconds` later, at `gain`.
+    fn delayed(audio: &[f32], seconds: f64, gain: f32) -> Vec<f32> {
+        let by = s(seconds);
+        (0..audio.len())
+            .map(|i| if i >= by { audio[i - by] * gain } else { 0.0 })
+            .collect()
+    }
+
+    /// The power of the echo left in `cleaned` against that of `echo`, in
+    /// dB (0 dB: all of it). `cleaned` is fitted (least squares) as a mix of
+    /// `voice` and each of the echo's `paths` (which add up to `echo`), and
+    /// what is left is the fitted paths' sum.
+    fn echo_left_db(cleaned: &[f32], voice: &[f32], paths: &[&[f32]], echo: &[f32]) -> f32 {
         let dot = |x: &[f32], y: &[f32]| {
             x.iter()
                 .zip(y)
                 .map(|(a, b)| f64::from(*a) * f64::from(*b))
                 .sum::<f64>()
         };
-        let (vv, ee, ve) = (dot(voice, voice), dot(echo, echo), dot(voice, echo));
-        let (cv, ce) = (dot(cleaned, voice), dot(cleaned, echo));
-        let share = (vv * ce - ve * cv) / (vv * ee - ve * ve);
-        (20.0 * share.abs().max(1e-6).log10()) as f32
+        let basis: Vec<&[f32]> = std::iter::once(voice)
+            .chain(paths.iter().copied())
+            .collect();
+        let n = basis.len();
+        // The normal equations, solved by Gaussian elimination.
+        let mut rows: Vec<Vec<f64>> = basis
+            .iter()
+            .map(|x| {
+                let mut row: Vec<f64> = basis.iter().map(|y| dot(x, y)).collect();
+                row.push(dot(x, cleaned));
+                row
+            })
+            .collect();
+        for col in 0..n {
+            let pivot = (col..n)
+                .max_by(|&a, &b| rows[a][col].abs().total_cmp(&rows[b][col].abs()))
+                .unwrap();
+            rows.swap(col, pivot);
+            for row in 0..n {
+                if row != col {
+                    let factor = rows[row][col] / rows[col][col];
+                    for k in col..=n {
+                        rows[row][k] -= factor * rows[col][k];
+                    }
+                }
+            }
+        }
+        let weights: Vec<f64> = (0..n).map(|i| rows[i][n] / rows[i][i]).collect();
+        let left: f64 = (0..echo.len())
+            .map(|t| {
+                (1..n)
+                    .map(|k| weights[k] * f64::from(basis[k][t]))
+                    .sum::<f64>()
+                    .powi(2)
+            })
+            .sum();
+        let all: f64 = echo.iter().map(|&x| f64::from(x).powi(2)).sum();
+        (10.0 * (left / all).max(1e-12).log10()) as f32
     }
 
     #[test]
