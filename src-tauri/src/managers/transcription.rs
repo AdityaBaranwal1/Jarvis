@@ -1209,14 +1209,16 @@ impl TranscriptionManager {
             return None;
         }
         let cancelling = Instant::now();
-        let raw = std::mem::take(&mut tracks.mic);
-        tracks.mic = sources::cancel_echo(&raw, &tracks.system, is_cancelled)?;
-        info!(
-            "Mixed capture: echo cancelled in {}ms (microphone {:+.1} dB)",
-            cancelling.elapsed().as_millis(),
-            sources::level_change_db(&raw, &tracks.mic)
-        );
-        drop(raw);
+        let before = sources::power(&tracks.mic);
+        if sources::cancel_echo(&mut tracks.mic, &tracks.system, is_cancelled)? {
+            info!(
+                "Mixed capture: echo cancelled in {}ms (microphone {:+.1} dB)",
+                cancelling.elapsed().as_millis(),
+                sources::change_db(before, sources::power(&tracks.mic))
+            );
+        } else {
+            debug!("Mixed capture: nothing audible played; no echo to cancel");
+        }
         let speech = |source: Source| -> Option<Vec<std::ops::Range<usize>>> {
             let track = tracks.track(source);
             if !settings.vad_enabled {

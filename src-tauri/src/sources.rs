@@ -40,9 +40,21 @@ const AEC_FRAME: usize = RATE / 100;
 /// (`MAX_LAG_MS` in the vendored recorder's `mixed.rs`), and the canceller
 /// only removes an echo that comes after its reference.
 const AEC_RENDER_LEAD: usize = 150 * RATE / 1000;
-/// How long the canceller adapts before the recording is run through it, in
-/// frames (20 s), and the silence after that (500 ms).
-const AEC_WARM_UP: isize = 2000;
+/// The canceller's own delay: its output trails its input by this many
+/// samples (AEC3's 64-sample blocks, framed and overlap-added).
+const AEC_LATENCY: usize = 128;
+/// System audio the canceller counts as playing: AEC3's active-render level
+/// (100 on the 16-bit scale, about -50 dBFS RMS).
+const AEC_PLAYING_LEVEL: f32 = 100.0 / 32768.0;
+/// Before the recording is run through it, the canceller adapts on the
+/// stretches where the speakers play (and this many frames either side, for
+/// the echo's tail: 500 ms) until it has heard this many frames of them
+/// playing (10 s: AEC3 leaves its start-up state, and its headset detector
+/// decides, after about 6 s of it), looping them if need be, but at most
+/// this many frames in all (60 s). Then this many frames of silence (500 ms).
+const AEC_ADAPT_AROUND: usize = 50;
+const AEC_ADAPT_PLAYING: usize = 1000;
+const AEC_ADAPT_MAX: usize = 6000;
 const AEC_PAUSE: usize = 50;
 
 /// Envelope resolution for the echo checks: 20 ms.
@@ -61,12 +73,12 @@ const ECHO_TEXT_CORRELATION: f32 = 0.5;
 const ECHO_TEXT_SHARE: f32 = 0.9;
 const ECHO_TEXT_MIN_WORDS: usize = 4;
 const ECHO_TEXT_MAX_WORDS: usize = 60;
-/// Loudness-based speech: frames this far above the channel's noise floor
-/// (RMS, about 10 dB) and above -70 dBFS, bridged over 300 ms pauses. The
-/// floor counts only when the loud frames are this far above the quiet
-/// ones (RMS, 20 dB).
+/// Loudness-based speech: frames above -70 dBFS and, when the channel has a
+/// noise floor (its loud frames at least this far above its quiet ones:
+/// RMS, 10 dB), this far above the floor (RMS, 10 dB) or halfway (in dB) to
+/// the loud frames, whichever is lower; bridged over 300 ms pauses.
 const LOUD_ABOVE_NOISE: f32 = 3.16;
-const LOUD_RANGE: f32 = 10.0;
+const LOUD_RANGE: f32 = 3.16;
 const LOUD_MIN_LEVEL: f32 = 3e-4;
 const LOUD_GAP_FRAMES: usize = 15;
 
@@ -179,28 +191,34 @@ fn padded(track: &[f32], range: &Range<usize>) -> Range<usize> {
     start..end
 }
 
-/// The microphone channel with the speakers' echo cancelled: WebRTC's echo
-/// canceller (AEC3, the one calls use, via `sonora`) with the system channel
-/// as its reference. What is left is the user's own voice, also while both
-/// talk at once; with headphones (no echo) it passes through. `None` if
-/// `is_cancelled` turned true meanwhile (checked every second of audio).
+/// Cancels the speakers' echo out of the microphone channel, in place:
+/// WebRTC's echo canceller (AEC3, the one calls use, via `sonora`) with the
+/// system channel as its reference. What is left is the user's own voice,
+/// also while both talk at once; with headphones (no echo) it passes
+/// through. `Some(false)` if nothing audible was played (the microphone is
+/// left as it is), `None` if `is_cancelled` turned true meanwhile (checked
+/// every second of audio; the microphone is then partly processed).
 ///
-/// The whole recording is at hand, so the canceller first adapts where the
-/// speakers start playing ([`AEC_WARM_UP`]): started cold it takes every
-/// sound for echo for a few seconds, the user's first words with it, even
-/// on headphones.
+/// The whole recording is at hand, so the canceller first adapts on where
+/// the speakers play ([`AEC_ADAPT_PLAYING`]): started cold, AEC3 takes every
+/// sound for echo for seconds, the user's first words with it, even on
+/// headphones.
 pub fn cancel_echo(
-    mic: &[f32],
+    mic: &mut [f32],
     system: &[f32],
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<f32>> {
-    let Some(first_sound) = system
-        .chunks(ENV_FRAME)
-        .position(|frame| rms(frame) > LOUD_MIN_LEVEL)
-    else {
+) -> Option<bool> {
+    // Step `j` hears system frame `j` and microphone frame `j - lead`.
+    let lead = AEC_RENDER_LEAD / AEC_FRAME;
+    let steps = mic.len().div_ceil(AEC_FRAME) + lead;
+    let playing: Vec<bool> = (0..steps)
+        .map(|j| rms(&aec_frame(system, (j * AEC_FRAME) as isize)) > AEC_PLAYING_LEVEL)
+        .collect();
+    if !playing.contains(&true) {
         // Nothing (audible) was played: nothing to cancel.
-        return Some(mic.to_vec());
-    };
+        return Some(false);
+    }
+    let adapt_on = around(&playing, AEC_ADAPT_AROUND);
     let stream = sonora::StreamConfig::new(RATE as u32, 1);
     let mut canceller = sonora::AudioProcessing::builder()
         .config(sonora::Config {
@@ -210,70 +228,82 @@ pub fn cancel_echo(
         .capture_config(stream)
         .render_config(stream)
         .build();
-    let lead = (AEC_RENDER_LEAD / AEC_FRAME) as isize;
-    let frames = mic.len().div_ceil(AEC_FRAME) as isize;
-    let first = (first_sound * ENV_FRAME / AEC_FRAME) as isize;
     let mut out = [0.0f32; AEC_FRAME];
-    let mut cleaned = vec![0.0f32; mic.len()];
     let mut run = || -> Result<Option<()>, sonora::Error> {
+        let frame_at = |track: &[f32], j: usize| aec_frame(track, j as isize * AEC_FRAME as isize);
+        let mic_at = |mic: &[f32], j: usize| {
+            aec_frame(mic, (j as isize - lead as isize) * AEC_FRAME as isize)
+        };
         // Adapt: to the room's echo, or to there being none.
-        for (n, k) in (first - lead..(first + AEC_WARM_UP).min(frames)).enumerate() {
-            if n % 100 == 0 && is_cancelled() {
+        let (mut heard, mut fed) = (0, 0);
+        for j in (0..steps).filter(|&j| adapt_on[j]).cycle() {
+            if fed % 100 == 0 && is_cancelled() {
                 return Ok(None);
             }
-            aec_step(&mut canceller, mic, system, k, &mut out)?;
+            aec_step(
+                &mut canceller,
+                &frame_at(system, j),
+                &mic_at(mic, j),
+                &mut out,
+            )?;
+            fed += 1;
+            heard += usize::from(playing[j]);
+            if heard >= AEC_ADAPT_PLAYING || fed >= AEC_ADAPT_MAX {
+                break;
+            }
         }
         // A pause, so what played then isn't taken for what plays next.
+        let silence = [0.0f32; AEC_FRAME];
         for _ in 0..AEC_PAUSE {
-            aec_step(&mut canceller, &[], &[], 0, &mut out)?;
+            aec_step(&mut canceller, &silence, &silence, &mut out)?;
         }
-        // The recording, from the system channel's start: the microphone
-        // frames before the first are silence.
-        for k in -lead..frames {
-            if k % 100 == 0 && is_cancelled() {
+        // The recording, from the system channel's start (the microphone is
+        // silent before its own), and on until the canceller has given
+        // back its last sample. Its output trails its input, so it is
+        // written over microphone audio that has already been read.
+        for j in 0..steps + AEC_LATENCY.div_ceil(AEC_FRAME) {
+            if j % 100 == 0 && is_cancelled() {
                 return Ok(None);
             }
-            aec_step(&mut canceller, mic, system, k, &mut out)?;
-            if k >= 0 {
-                let start = k as usize * AEC_FRAME;
-                let end = (start + AEC_FRAME).min(mic.len());
-                cleaned[start..end].copy_from_slice(&out[..end - start]);
+            let near = mic_at(mic, j);
+            aec_step(&mut canceller, &frame_at(system, j), &near, &mut out)?;
+            let at = (j as isize - lead as isize) * AEC_FRAME as isize - AEC_LATENCY as isize;
+            for (i, &sample) in out.iter().enumerate() {
+                let to = at + i as isize;
+                if to >= 0 && (to as usize) < mic.len() {
+                    mic[to as usize] = sample;
+                }
             }
         }
         Ok(Some(()))
     };
     match run() {
-        Ok(done) => done.map(|()| cleaned),
+        Ok(done) => done.map(|()| true),
         Err(e) => {
             // Keep the user's speech over removing the speakers'.
-            warn!("Mixed capture: echo cancellation failed ({e}); using the microphone as is");
-            Some(mic.to_vec())
+            warn!("Mixed capture: echo cancellation failed ({e}); the microphone is used as it is");
+            Some(true)
         }
     }
 }
 
-/// One frame through the canceller: microphone frame `k` (silence outside
-/// the recording) as the capture, with the system channel
-/// [`AEC_RENDER_LEAD`] ahead of it as the reference. The canceller must hear
-/// the speakers before the microphone does, and the system channel can
-/// trail the microphone by up to the recorder's lag. The cleaned frame goes
-/// to `out`.
+/// One frame through the canceller: `far`, the system channel (the
+/// reference), then `near`, the microphone; the cleaned frame goes to `out`.
+/// The system channel is fed [`AEC_RENDER_LEAD`] ahead: the canceller must
+/// hear the speakers before the microphone does, and the system channel can
+/// trail the microphone by up to the recorder's lag.
 fn aec_step(
     canceller: &mut sonora::AudioProcessing,
-    mic: &[f32],
-    system: &[f32],
-    k: isize,
+    far: &[f32; AEC_FRAME],
+    near: &[f32; AEC_FRAME],
     out: &mut [f32; AEC_FRAME],
 ) -> Result<(), sonora::Error> {
-    let start = k * AEC_FRAME as isize;
-    let far = aec_frame(system, start + AEC_RENDER_LEAD as isize);
-    let near = aec_frame(mic, start);
     let mut far_out = [0.0f32; AEC_FRAME];
-    canceller.process_render_f32(&[&far], &mut [&mut far_out])?;
-    canceller.process_capture_f32(&[&near], &mut [out])
+    canceller.process_render_f32(&[far], &mut [&mut far_out])?;
+    canceller.process_capture_f32(&[near], &mut [out])
 }
 
-/// `track[start..]`'s first frame, silence where it lies outside the track.
+/// The frame of `track` from `start`, silence where it lies outside.
 fn aec_frame(track: &[f32], start: isize) -> [f32; AEC_FRAME] {
     let mut frame = [0.0f32; AEC_FRAME];
     for (i, sample) in frame.iter_mut().enumerate() {
@@ -287,15 +317,38 @@ fn aec_frame(track: &[f32], start: isize) -> [f32; AEC_FRAME] {
     frame
 }
 
+/// `flags`, each widened by `reach` either side.
+fn around(flags: &[bool], reach: usize) -> Vec<bool> {
+    let mut near = vec![false; flags.len()];
+    let mut last = None;
+    for (j, &flag) in flags.iter().enumerate() {
+        if flag {
+            last = Some(j);
+        }
+        near[j] = last.is_some_and(|l| j - l <= reach);
+    }
+    let mut next = None;
+    for (j, &flag) in flags.iter().enumerate().rev() {
+        if flag {
+            next = Some(j);
+        }
+        near[j] |= next.is_some_and(|n| n - j <= reach);
+    }
+    near
+}
+
 fn rms(audio: &[f32]) -> f32 {
     (audio.iter().map(|s| s * s).sum::<f32>() / audio.len().max(1) as f32).sqrt()
 }
 
-/// How much louder (+) or quieter (-) `after` is than `before` overall, in
-/// dB (0 when either is silent): for the log, what the canceller took out.
-pub fn level_change_db(before: &[f32], after: &[f32]) -> f32 {
-    let energy = |audio: &[f32]| audio.iter().map(|&s| f64::from(s * s)).sum::<f64>();
-    let (before, after) = (energy(before), energy(after));
+/// Mean power of `audio` (0 when empty).
+pub fn power(audio: &[f32]) -> f64 {
+    audio.iter().map(|&s| f64::from(s * s)).sum::<f64>() / audio.len().max(1) as f64
+}
+
+/// The change from power `before` to `after`, in dB (0 when either is 0):
+/// for the log, what the canceller took out.
+pub fn change_db(before: f64, after: f64) -> f32 {
     if before <= 0.0 || after <= 0.0 {
         return 0.0;
     }
@@ -368,9 +421,10 @@ fn correlation(a: &[f32], b: &[f32]) -> Option<f32> {
 }
 
 /// The speech in a channel by loudness, for when Silero isn't used (VAD
-/// switched off, or failed). Only a clear noise floor is left out: when the
-/// channel's quietest frames aren't far below its loud ones (continuous
-/// speech, steady noise), everything that isn't near-silence is kept.
+/// switched off, or failed). Only a noise floor is left out: when the
+/// channel's quietest frames aren't well below its loud ones (continuous
+/// speech, or steady noise alone), everything that isn't near-silence is
+/// kept, as VAD off promises.
 pub fn loud_stretches(track: &[f32]) -> Vec<Range<usize>> {
     let levels = envelope(track, 0, track.len());
     if levels.is_empty() {
@@ -386,7 +440,9 @@ pub fn loud_stretches(track: &[f32]) -> Vec<Range<usize>> {
     let quiet = sorted[sorted.len() / 10];
     let loud = sorted[sorted.len() * 9 / 10];
     let threshold = if loud > quiet * LOUD_RANGE {
-        (quiet * LOUD_ABOVE_NOISE).max(LOUD_MIN_LEVEL)
+        (quiet * LOUD_ABOVE_NOISE)
+            .min((quiet * loud).sqrt())
+            .max(LOUD_MIN_LEVEL)
     } else {
         LOUD_MIN_LEVEL
     };
@@ -425,8 +481,25 @@ pub fn repeats_the_speakers(echo_likeness: f32, me: &str, them: &str) -> bool {
         return false;
     }
     let them = words(them);
+    // A negation they didn't say makes it the user's answer, however many
+    // other words it shares ("I do not agree ..." over "I do agree ...").
+    let negations = |words: &[String]| {
+        words
+            .iter()
+            .filter(|word| NEGATIONS.contains(&word.as_str()))
+            .count()
+    };
+    if negations(&me) > negations(&them) {
+        return false;
+    }
     common_subsequence(&me, &them) as f32 >= ECHO_TEXT_SHARE * me.len() as f32
 }
+
+/// Words that turn a sentence around ("t" is what "don't", "isn't" and the
+/// like leave after [`words`] splits them).
+const NEGATIONS: [&str; 9] = [
+    "not", "no", "never", "t", "cannot", "nor", "neither", "nothing", "nobody",
+];
 
 /// The length of the longest common subsequence of `a` and `b`.
 fn common_subsequence(a: &[String], b: &[String]) -> usize {
@@ -622,74 +695,161 @@ mod tests {
 
     /// Mean power of `audio[range]` in dB.
     fn level_db(audio: &[f32], range: Range<usize>) -> f32 {
-        let part = &audio[range];
-        let power = part.iter().map(|&x| f64::from(x * x)).sum::<f64>() / part.len() as f64;
-        (10.0 * power.max(1e-20).log10()) as f32
+        (10.0 * power(&audio[range]).max(1e-20).log10()) as f32
     }
 
     fn louder(audio: &[f32], gain: f32) -> Vec<f32> {
         audio.iter().map(|x| x * gain).collect()
     }
 
+    /// `audio` over `range`, silence elsewhere.
+    fn only(audio: &[f32], range: Range<usize>) -> Vec<f32> {
+        (0..audio.len())
+            .map(|i| if range.contains(&i) { audio[i] } else { 0.0 })
+            .collect()
+    }
+
+    /// Steady white noise at `rms`.
+    fn noise(seconds: f64, seed: u32, rms: f32) -> Vec<f32> {
+        let mut state = seed;
+        (0..s(seconds))
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * rms * 12f32.sqrt()
+            })
+            .collect()
+    }
+
+    /// The microphone after [`cancel_echo`], which must have run.
+    fn cancelled(mic: &[f32], system: &[f32]) -> Vec<f32> {
+        let mut cleaned = mic.to_vec();
+        assert_eq!(cancel_echo(&mut cleaned, system, &|| false), Some(true));
+        cleaned
+    }
+
+    /// How far `after` is below `before`, in dB, over each `step` seconds
+    /// from `from` to `to`.
+    fn drops(before: &[f32], after: &[f32], from: f64, to: f64, step: f64) -> Vec<f32> {
+        let mut drops = Vec::new();
+        let mut at = from;
+        while at + step <= to + 1e-9 {
+            let range = span(at, at + step);
+            drops.push(level_db(before, range.clone()) - level_db(after, range));
+            at += step;
+        }
+        drops
+    }
+
     #[test]
     fn the_speakers_echo_is_cancelled() {
         let system = bursts(8.0, 7);
-        let mic = microphone(&[&echo_of(&system, 0.06, 0.3)]);
-        let cleaned = cancel_echo(&mic, &system, &|| false).unwrap();
-        assert_eq!(cleaned.len(), mic.len());
+        let echo = echo_of(&system, 0.06, 0.3);
+        let mic = microphone(&[&echo]);
+        let cleaned = cancelled(&mic, &system);
         // From the start: the canceller adapted first.
-        let removed = level_db(&mic, span(0.0, 8.0)) - level_db(&cleaned, span(0.0, 8.0));
-        println!("echo down {removed:.1} dB");
-        assert!(removed > 15.0, "echo down {removed:.1} dB");
-        assert!(level_change_db(&mic, &cleaned) < -10.0);
+        let removed = drops(&mic, &cleaned, 0.0, 8.0, 1.0);
+        println!("echo down per second: {removed:.1?}");
+        assert!(removed.iter().all(|&r| r > 15.0), "{removed:?}");
+        // A short take, with less to adapt on.
+        let short = microphone(&[&echo[..s(2.0)]]);
+        let removed = drops(&short, &cancelled(&short, &system[..s(2.0)]), 0.0, 2.0, 0.5);
+        assert!(removed.iter().all(|&r| r > 15.0), "short take {removed:?}");
+        // The microphone's gain doubling halfway (an AGC step).
+        let stepped: Vec<f32> = (0..echo.len())
+            .map(|i| if i < s(4.0) { echo[i] } else { echo[i] * 2.0 })
+            .collect();
+        let mic = microphone(&[&stepped]);
+        let removed = drops(&mic, &cancelled(&mic, &system), 4.5, 8.0, 0.5);
+        assert!(
+            removed.iter().all(|&r| r > 15.0),
+            "after a gain step {removed:?}"
+        );
     }
 
     #[test]
     fn talking_over_the_speakers_keeps_the_voice() {
+        // Both talking throughout, from the first second.
         let system = bursts(8.0, 7);
-        let voice: Vec<f32> = bursts(8.0, 3)
-            .iter()
-            .enumerate()
-            .map(|(i, v)| if i >= s(4.0) { v * 0.5 } else { 0.0 })
-            .collect();
+        let voice = louder(&bursts(8.0, 3), 0.5);
         let mic = microphone(&[&echo_of(&system, 0.06, 0.3), &voice]);
-        let cleaned = cancel_echo(&mic, &system, &|| false).unwrap();
-        // Both talking: the voice is still there, at about its level, and
-        // the cleaned microphone follows it rather than the speakers.
-        let window = span(4.5, 7.5);
-        let lost = level_db(&voice, window.clone()) - level_db(&cleaned, window.clone());
-        let follows = echo_correlation(&cleaned, &voice, &window);
-        println!("voice down {lost:.1} dB, follows it at {follows:.2}");
-        assert!(lost < 6.0, "voice down {lost:.1} dB");
+        let cleaned = cancelled(&mic, &system);
+        // The voice is still there, at about its level, and the cleaned
+        // microphone follows it rather than the speakers.
+        let lost = drops(&voice, &cleaned, 0.0, 8.0, 1.0);
+        let follows = echo_correlation(&cleaned, &voice, &span(0.5, 7.5));
+        println!("voice down per second {lost:.1?}, follows it at {follows:.2}");
+        assert!(lost.iter().all(|&l| l < 9.0), "{lost:?}");
+        assert!(level_db(&voice, span(0.0, 8.0)) - level_db(&cleaned, span(0.0, 8.0)) < 6.0);
         assert!(follows > 0.8, "follows the voice at {follows:.2}");
     }
 
     #[test]
     fn without_echo_the_microphone_passes_through() {
         let voice = louder(&bursts(8.0, 3), 0.5);
-        // Nothing played: untouched.
-        let silent = vec![0.0; voice.len()];
-        assert_eq!(cancel_echo(&voice, &silent, &|| false), Some(voice.clone()));
-        // Headphones: the speakers play but the microphone hears only the
-        // user, who is kept at their level, first words included.
+        // Nothing played, or only a faint hiss: untouched.
         let system = bursts(8.0, 7);
-        let mic = microphone(&[&voice]);
-        let cleaned = cancel_echo(&mic, &system, &|| false).unwrap();
-        for second in 0..8 {
-            let range = span(second as f64, second as f64 + 1.0);
-            let lost = level_db(&mic, range.clone()) - level_db(&cleaned, range);
-            assert!(lost < 3.0, "voice down {lost:.1} dB in second {second}");
+        for played in [vec![0.0; voice.len()], louder(&system, 1e-4)] {
+            let mut mic = voice.clone();
+            assert_eq!(cancel_echo(&mut mic, &played, &|| false), Some(false));
+            assert_eq!(mic, voice);
         }
-        // Only a faint hiss played: nothing to cancel either.
-        let hiss: Vec<f32> = louder(&system, 1e-4);
-        assert_eq!(cancel_echo(&voice, &hiss, &|| false), Some(voice.clone()));
+        // Headphones: the speakers play but the microphone hears only the
+        // user, who is kept at their level, first words included, in a long
+        // take or a short one.
+        let mic = microphone(&[&voice]);
+        for seconds in [8.0, 3.0, 1.5] {
+            let (mic, system) = (&mic[..s(seconds)], &system[..s(seconds)]);
+            let lost = drops(mic, &cancelled(mic, system), 0.0, seconds, 0.5);
+            println!("headphones, {seconds} s take: voice down {lost:.1?}");
+            assert!(lost.iter().all(|&l| l < 3.0), "{seconds} s take: {lost:?}");
+        }
+    }
+
+    #[test]
+    fn a_notification_then_playback_much_later_keeps_the_voice() {
+        // On headphones: a short sound early on, then playback from 25 s
+        // while the user talks. The canceller must have adapted on the
+        // playback, not just on the notification.
+        let played = bursts(34.0, 7);
+        let system: Vec<f32> = (0..played.len())
+            .map(|i| {
+                let notification = span(0.5, 0.8).contains(&i);
+                if notification || i >= s(25.0) {
+                    played[i]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let voice = only(&louder(&bursts(34.0, 3), 0.5), span(24.0, 34.0));
+        let mic = microphone(&[&voice]);
+        let lost = drops(&mic, &cancelled(&mic, &system), 24.0, 34.0, 1.0);
+        println!("late playback: voice down {lost:.1?}");
+        assert!(lost.iter().all(|&l| l < 3.0), "{lost:?}");
+    }
+
+    #[test]
+    fn the_cleaned_microphone_stays_aligned_to_the_end() {
+        // The canceller's own delay is taken out, and its last samples
+        // come back.
+        let voice = noise(4.0, 5, 0.1);
+        let cleaned = cancelled(&voice, &noise(4.0, 9, 0.1));
+        let product = |lag: usize| -> f64 {
+            (s(1.0)..s(3.0))
+                .map(|i| f64::from(voice[i]) * f64::from(cleaned[i + lag]))
+                .sum()
+        };
+        let best = (0..300).max_by(|&a, &b| product(a).total_cmp(&product(b)));
+        assert_eq!(best, Some(0));
+        let end = voice.len() - AEC_LATENCY..voice.len();
+        assert!(level_db(&voice, end.clone()) - level_db(&cleaned, end) < 3.0);
     }
 
     #[test]
     fn cancelling_echo_stops_on_a_cancel() {
         let system = bursts(2.0, 7);
-        let mic = microphone(&[&echo_of(&system, 0.06, 0.3)]);
-        assert_eq!(cancel_echo(&mic, &system, &|| true), None);
+        let mut mic = microphone(&[&echo_of(&system, 0.06, 0.3)]);
+        assert_eq!(cancel_echo(&mut mic, &system, &|| true), None);
     }
 
     #[test]
@@ -756,12 +916,25 @@ mod tests {
         ] {
             assert!(!repeats_the_speakers(0.9, reply, them), "{reply}");
         }
-        // Sharing most words isn't enough: a contradiction is kept.
-        assert!(!repeats_the_speakers(
-            0.9,
-            "I do not agree with the proposed plan",
-            "I do agree with the proposed plan"
-        ));
+        // Sharing most words isn't enough: a contradiction is kept, however
+        // long, but an echo of one isn't.
+        for (me, them) in [
+            (
+                "I do not agree with the proposed plan",
+                "I do agree with the proposed plan",
+            ),
+            (
+                "I do not agree with the proposed plan for next week",
+                "I do agree with the proposed plan for next week",
+            ),
+            (
+                "we don't ship the new build to every customer on friday",
+                "we ship the new build to every customer on friday",
+            ),
+        ] {
+            assert!(!repeats_the_speakers(0.9, me, them), "{me}");
+            assert!(repeats_the_speakers(0.9, me, me), "{me}");
+        }
         // Long turns aren't matched word by word.
         let long = "word ".repeat(ECHO_TEXT_MAX_WORDS + 1);
         assert!(!repeats_the_speakers(0.9, &long, &long));
@@ -798,6 +971,27 @@ mod tests {
             })
             .collect();
         assert_eq!(loud_stretches(&track), vec![0..track.len()]);
+    }
+
+    #[test]
+    fn loudness_leaves_out_a_moderate_noise_floor() {
+        // A fan at 0.002 RMS throughout, speech at about 0.01 RMS (14 dB
+        // above it) for one second: the fan alone isn't speech.
+        let fan = noise(4.0, 13, 0.002);
+        let track: Vec<f32> = (0..s(4.0))
+            .map(|i| {
+                let voice = if span(1.0, 2.0).contains(&i) {
+                    (i as f32 * 0.07).sin() * 0.014
+                } else {
+                    0.0
+                };
+                fan[i] + voice
+            })
+            .collect();
+        let found = loud_stretches(&track);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].start + ENV_FRAME >= s(1.0) && found[0].end <= s(2.0) + ENV_FRAME);
+        assert!(found[0].len() >= s(1.0) - 2 * ENV_FRAME, "{found:?}");
     }
 
     #[test]
