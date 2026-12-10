@@ -52,7 +52,12 @@ const AEC_PLAYING_LEVEL: f32 = 100.0 / 32768.0;
 /// (the 90th percentile of its audible ones) reach this (about -30 dBFS
 /// RMS), short of its peaks passing this: played quietly but turned up
 /// loud, it still echoes, and AEC3 only adapts to audio above
-/// [`AEC_PLAYING_LEVEL`]. Its filter takes the gain in its stride.
+/// [`AEC_PLAYING_LEVEL`]. Its filter takes the gain in its stride. The
+/// microphone likewise, by its frames where the speakers play and their
+/// echo follows, and its output turned back down: AEC3 counts its filter
+/// converged only on a microphone above about -56 dBFS (50 on the 16-bit
+/// scale), so a quiet echo heard by a quiet microphone (-72 dBFS) was
+/// found but never cancelled.
 const AEC_REFERENCE_LEVEL: f32 = 0.03;
 const AEC_REFERENCE_PEAK: f32 = 0.5;
 /// Before the recording is run through it, the canceller adapts on the
@@ -347,6 +352,13 @@ pub fn cancel_echo(
         .sum();
     drop(compared);
     let adapt_on = with_tail(&playing, AEC_ADAPT_TAIL);
+    let heard_levels: Vec<f32> = (0..steps)
+        .filter(|&j| adapt_on[j])
+        .filter_map(|j| j.checked_sub(lead))
+        .map(|k| rms(&aec_frame(mic, k * AEC_FRAME)))
+        .filter(|&level| level > 0.0)
+        .collect();
+    let near_gain = louder_for_canceller(heard_levels, mic).unwrap_or(1.0);
     let stream = sonora::StreamConfig::new(RATE as u32, 1);
     let mut canceller = sonora::AudioProcessing::builder()
         .config(sonora::Config {
@@ -362,7 +374,11 @@ pub fn cancel_echo(
         far
     };
     let near_at = |mic: &[f32], j: usize| match j.checked_sub(lead) {
-        Some(k) => aec_frame(mic, k * AEC_FRAME),
+        Some(k) => {
+            let mut near = aec_frame(mic, k * AEC_FRAME);
+            near.iter_mut().for_each(|sample| *sample *= near_gain);
+            near
+        }
         None => [0.0; AEC_FRAME],
     };
     let mut out = [0.0f32; AEC_FRAME];
@@ -391,10 +407,11 @@ pub fn cancel_echo(
             .zip(loss)
             .map(|(unknown, loss)| loss - unknown);
         debug!(
-            "echo check: {path:?}, a copy in {blocks} of {} blocks ({:.1} s of {:.1} s); echo return loss moved {moved:.2?} dB (now {loss:.1?}), ERLE {:.1?} dB, delay {:?} ms, after {} adapting frames ({heard} playing)",
+            "echo check: {path:?}, a copy in {blocks} of {} blocks ({:.1} s of {:.1} s); microphone turned up {:.1} dB; echo return loss moved {moved:.2?} dB (now {loss:.1?}), ERLE {:.1?} dB, delay {:?} ms, after {} adapting frames ({heard} playing)",
             compared_blocks,
             cancelled_for as f32 / RATE as f32,
             mic.len() as f32 / RATE as f32,
+            20.0 * near_gain.log10(),
             stats.echo_return_loss_enhancement,
             stats.delay_ms,
             adapt.len()
@@ -426,7 +443,7 @@ pub fn cancel_echo(
                 let cleaned = &out[(from - at) as usize..(to - at) as usize];
                 for (i, &cleaned) in (from as usize..to as usize).zip(cleaned) {
                     let weight = cancel_weight(&cancel_in, i);
-                    mic[i] = cleaned * weight + mic[i] * (1.0 - weight);
+                    mic[i] = cleaned / near_gain * weight + mic[i] * (1.0 - weight);
                 }
             }
         }
@@ -446,17 +463,24 @@ pub fn cancel_echo(
 /// [`AEC_REFERENCE_LEVEL`]), from its frames' `levels`; `None` if nothing
 /// in it is audible (all of it under -70 dBFS).
 fn reference_gain(system: &[f32], levels: &[f32]) -> Option<f32> {
-    let mut audible: Vec<f32> = levels
+    let audible: Vec<f32> = levels
         .iter()
         .copied()
         .filter(|&level| level > LOUD_MIN_LEVEL)
         .collect();
-    if audible.is_empty() {
+    louder_for_canceller(audible, system)
+}
+
+/// How far `audio` is turned up for the canceller (see
+/// [`AEC_REFERENCE_LEVEL`]), from the `levels` of the frames that count;
+/// `None` if there are none.
+fn louder_for_canceller(mut levels: Vec<f32>, audio: &[f32]) -> Option<f32> {
+    if levels.is_empty() {
         return None;
     }
-    audible.sort_by(f32::total_cmp);
-    let loud = audible[audible.len() * 9 / 10];
-    let peak = system.iter().fold(0.0f32, |peak, &s| peak.max(s.abs()));
+    levels.sort_by(f32::total_cmp);
+    let loud = levels[levels.len() * 9 / 10];
+    let peak = audio.iter().fold(0.0f32, |peak, &s| peak.max(s.abs()));
     Some(
         (AEC_REFERENCE_LEVEL / loud)
             .min(AEC_REFERENCE_PEAK / peak)
@@ -1677,6 +1701,37 @@ mod tests {
         let removed = drops(&bare, &cancelled(&bare, &system), 0.0, 6.0, 1.0);
         println!("faint echo alone down {removed:.1?}");
         assert!(removed.iter().all(|&r| r > 8.0), "alone: {removed:?}");
+        // The speakers also played quietly (about -26 dBFS): their echo is
+        // about -71 dBFS on the microphone, alone or over a fainter hiss.
+        // (AEC3 counts its filter converged only on a microphone above
+        // about -56 dBFS, 50 on the 16-bit scale.)
+        let system = louder(&system, 0.35);
+        let echo = echo_of(&system, 0.06, 0.005);
+        let hiss = noise(12.0, 9, 1e-4);
+        for (label, mic) in [
+            ("alone", echo.clone()),
+            (
+                "over hiss",
+                echo.iter().zip(&hiss).map(|(e, h)| e + h).collect(),
+            ),
+        ] {
+            println!(
+                "quiet echo {label}: {:.1} dBFS",
+                level_db(&mic, span(0.0, 12.0))
+            );
+            let removed = drops(&mic, &cancelled(&mic, &system), 0.0, 6.0, 1.0);
+            println!("quiet echo {label} down {removed:.1?}");
+            assert!(removed.iter().all(|&r| r > 8.0), "{label}: {removed:?}");
+        }
+        // A word said loudly into it (peaks up to 0.8) for 0.6 s: the
+        // microphone is turned up no further than its loudest sound
+        // allows, or the canceller would clip the word.
+        let word = only(&louder(&bursts(12.0, 5), 1.6), span(6.0, 6.6));
+        let mic: Vec<f32> = echo.iter().zip(&word).map(|(e, w)| e + w).collect();
+        let (_, cleaned) = cancel(&mic, &system);
+        let lost = drops(&mic, &cleaned, 6.0, 6.6, 0.6);
+        println!("a loud word lost {lost:.2?} dB");
+        assert!(lost.iter().all(|&l| l.abs() < 1.0), "{lost:?}");
     }
 
     #[test]
