@@ -441,25 +441,36 @@ pub fn echo_correlation(mic: &[f32], system: &[f32], range: &Range<usize>) -> f3
     // The system channel over the range, widened by the offsets tried.
     let lead = ECHO_MAX_LEAD * ENV_FRAME;
     let from = range.start.saturating_sub(ECHO_MAX_TRAIL * ENV_FRAME);
-    let sys_env = envelope(system, from, range.end + lead);
+    let sys_env = envelope(system, from, range.end.saturating_add(lead));
     // System frame index aligned with mic frame 0 at offset zero.
     let origin = (range.start - from) / ENV_FRAME;
     let mut best = 0.0f32;
+    let mut sys = Vec::with_capacity(mic_env.len());
     for trail in -(ECHO_MAX_LEAD as isize)..=(ECHO_MAX_TRAIL as isize) {
         // The microphone trails the system channel by `trail` frames: its
-        // frame `i` lines up with system frame `at + i`. Near either end of
-        // the recording, only the frames both have are compared.
+        // frame `i` lines up with system frame `at + i`.
         let at = origin as isize - trail;
+        // Near either end of the recording, the system channel has no frame
+        // for some microphone frames: those are compared with silence, so a
+        // sound the microphone has there (the user's own "yes" before the
+        // echo) counts against the match. At least half the frames must
+        // line up with system frames.
         let first = (-at).max(0) as usize;
         let end = mic_env
             .len()
             .min((sys_env.len() as isize - at).max(0) as usize);
-        if end < first + (mic_env.len() / 2).max(5) {
+        if end < first + mic_env.len().div_ceil(2).max(5) {
             continue;
         }
-        let sys_first = (at + first as isize) as usize;
-        let sys = &sys_env[sys_first..sys_first + end - first];
-        if let Some(r) = correlation(&mic_env[first..end], sys) {
+        sys.clear();
+        sys.extend((0..mic_env.len()).map(|i| {
+            usize::try_from(at + i as isize)
+                .ok()
+                .and_then(|j| sys_env.get(j))
+                .copied()
+                .unwrap_or(0.0)
+        }));
+        if let Some(r) = correlation(&mic_env, &sys) {
             best = best.max(r);
         }
     }
@@ -1072,13 +1083,49 @@ mod tests {
         assert!(level_db(&voice, span(0.0, 8.0)) - level_db(&cleaned, span(0.0, 8.0)) < 6.0);
         assert!(follows > 0.8, "follows the voice at {follows:.2}");
         // An echo 300 ms late, 12 dB down, the user starting half a second
-        // after the speakers.
+        // after the speakers: the voice from its first word, and the echo
+        // under it. (AEC3's suppressor still dips the voice where both
+        // talk, by up to about 11 dB in a half second, as with a 60 ms
+        // path; whether that garbles words is for real speech to show.)
         let late = only(&voice, span(0.5, 8.0));
-        let mic = microphone(&[&echo_of(&system, 0.3, 0.25), &late]);
+        let echo = echo_of(&system, 0.3, 0.25);
+        let mic = microphone(&[&echo, &late]);
         let cleaned = cancelled(&mic, &system);
-        let lost = drops(&late, &cleaned, 1.0, 8.0, 1.0);
-        println!("late echo, voice down per second {lost:.1?}");
+        let lost = drops(&late, &cleaned, 0.5, 7.5, 1.0);
+        let follows = echo_correlation(&cleaned, &late, &span(0.5, 7.5));
+        let echo_left: Vec<f32> = (0..7)
+            .map(|k| {
+                let range = span(0.5 + k as f64, 1.5 + k as f64);
+                echo_left_db(&cleaned[range.clone()], &late[range.clone()], &echo[range])
+            })
+            .collect();
+        println!(
+            "late echo: voice down per second {lost:.1?}, follows it at {follows:.2}, echo left {echo_left:.1?} dB"
+        );
         assert!(lost.iter().all(|&l| l < 9.0), "late echo: {lost:?}");
+        assert!(
+            follows > 0.8,
+            "late echo: follows the voice at {follows:.2}"
+        );
+        assert!(
+            echo_left.iter().all(|&e| e < -14.0),
+            "late echo: {echo_left:?}"
+        );
+    }
+
+    /// How much of `echo` is left in `cleaned`, in dB, from the best fit of
+    /// `cleaned` as a mix of `voice` and `echo` (0 dB: all of it).
+    fn echo_left_db(cleaned: &[f32], voice: &[f32], echo: &[f32]) -> f32 {
+        let dot = |x: &[f32], y: &[f32]| {
+            x.iter()
+                .zip(y)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum::<f64>()
+        };
+        let (vv, ee, ve) = (dot(voice, voice), dot(echo, echo), dot(voice, echo));
+        let (cv, ce) = (dot(cleaned, voice), dot(cleaned, echo));
+        let share = (vv * ce - ve * cv) / (vv * ee - ve * ve);
+        (20.0 * share.abs().max(1e-6).log10()) as f32
     }
 
     #[test]
@@ -1295,6 +1342,23 @@ mod tests {
         assert!(
             echo_correlation(&early, &system, &span(2.5, 4.0)) > 0.9,
             "early, at the end"
+        );
+        // But the user's own short reply there, just before the late echo
+        // or just after the early one, where the system channel has nothing
+        // to explain it: that turn isn't only their echo (its text could
+        // still be mostly theirs: "Yes, we shipped ...").
+        let reply = louder(&bursts(4.0, 3), 0.5);
+        let late = microphone(&[&echo_of(&system, 0.3, 0.1), &only(&reply, span(0.0, 0.25))]);
+        let r = echo_correlation(&late, &system, &span(0.0, 3.5));
+        assert!(
+            r < ECHO_TEXT_CORRELATION,
+            "a reply, then the late echo: {r:.2}"
+        );
+        let early = microphone(&[&early, &only(&noise(4.0, 11, 0.1), span(3.85, 4.0))]);
+        let r = echo_correlation(&early, &system, &span(1.0, 4.0));
+        assert!(
+            r < ECHO_TEXT_CORRELATION,
+            "the early echo, then a reply: {r:.2}"
         );
         // Someone else's speech doesn't follow the speakers.
         let voice = microphone(&[&bursts(4.0, 3)]);
