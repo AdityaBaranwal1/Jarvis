@@ -16,7 +16,7 @@
 
 use std::ops::Range;
 
-use log::warn;
+use log::{debug, warn};
 
 use crate::audio_toolkit::chunking::join_transcripts;
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
@@ -307,11 +307,19 @@ pub fn cancel_echo(
             unknown_loss.get_or_insert(canceller.statistics().echo_return_loss);
             heard += usize::from(playing[j]);
         }
-        let loss = canceller.statistics().echo_return_loss;
-        let echo_found = match (unknown_loss.flatten(), loss) {
-            (Some(unknown), Some(loss)) => loss > unknown + AEC_FOUND_ERL,
-            _ => false,
-        };
+        let stats = canceller.statistics();
+        let loss = stats.echo_return_loss;
+        let moved = unknown_loss
+            .flatten()
+            .zip(loss)
+            .map(|(unknown, loss)| loss - unknown);
+        debug!(
+            "echo check: echo return loss moved {moved:.2?} dB (now {loss:.1?}), ERLE {:.1?} dB, delay {:?} ms, after {} adapting frames ({heard} playing)",
+            stats.echo_return_loss_enhancement,
+            stats.delay_ms,
+            adapt.len()
+        );
+        let echo_found = moved.is_some_and(|moved| moved > AEC_FOUND_ERL);
         drop(adapt);
         if !echo_found {
             return Ok(Some(EchoCancelling::NoEcho));
