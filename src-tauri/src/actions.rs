@@ -11,7 +11,8 @@ use crate::managers::transcription::{Transcription, TranscriptionManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::remote_stt;
 use crate::settings::{
-    get_settings, AppSettings, CaptureSource, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID,
+    get_settings, AppSettings, CaptureSource, OverlayStyle, PasteMethod,
+    APPLE_INTELLIGENCE_PROVIDER_ID,
 };
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
@@ -867,6 +868,7 @@ impl ShortcutAction for TranscribeAction {
                     // Mixed recording is transcribed per source.
                     let transcription_time = Instant::now();
                     let is_cancelled = || rm.was_cancelled_since(cancel_generation);
+                    let per_source = matches!(recorded, RecordedAudio::Sources(_));
                     let transcription_result = match recorded {
                         RecordedAudio::Mono(samples) => {
                             tm.transcribe_recording_auto(samples, is_cancelled).await
@@ -972,6 +974,18 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             };
 
+                            // Jarvis: direct typing presses Enter for a line
+                            // break, which would send each "Me:"/"Them:" line
+                            // on its own in a chat app (or run it in a
+                            // terminal), so a Mixed transcript is typed as one
+                            // line. History keeps the lines.
+                            let final_text = if per_source
+                                && get_settings(&ah).paste_method == PasteMethod::Direct
+                            {
+                                crate::sources::one_line(&final_text)
+                            } else {
+                                final_text
+                            };
                             if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {

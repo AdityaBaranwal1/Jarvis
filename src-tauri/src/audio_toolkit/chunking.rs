@@ -36,10 +36,27 @@ const MIN_SPEECH_SAMPLES: usize = 250 * RATE / 1000;
 const MIN_SILENCE_SAMPLES: usize = 100 * RATE / 1000;
 const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
 
+/// Jarvis: the shortest speech [`find_speech`] keeps (a "yes" or "no"). Long-
+/// form chunking only places cuts by its segments, so it keeps Silero's 250
+/// ms; Mixed capture transcribes nothing but them.
+const MIN_REPLY_SAMPLES: usize = 90 * RATE / 1000;
+/// Jarvis: audio [`find_speech`] scores between checks for a cancel (10 s).
+const SCORE_BLOCK_SAMPLES: usize = 10 * RATE;
+
 /// Speech segments, in samples, from per-frame speech probabilities: Silero's
 /// `get_speech_timestamps` without a maximum speech length. `samples` is the
 /// length of the audio the probabilities score.
 fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<Range<usize>> {
+    speech_segments_over(probs, frame_samples, samples, MIN_SPEECH_SAMPLES)
+}
+
+/// [`speech_segments`], dropping speech no longer than `min_speech`.
+fn speech_segments_over(
+    probs: &[f32],
+    frame_samples: usize,
+    samples: usize,
+    min_speech: usize,
+) -> Vec<Range<usize>> {
     let mut segments: Vec<Range<usize>> = Vec::new();
     let mut triggered = false;
     let mut start = 0;
@@ -59,14 +76,14 @@ fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<R
             if at - end < MIN_SILENCE_SAMPLES {
                 continue;
             }
-            if end - start > MIN_SPEECH_SAMPLES {
+            if end - start > min_speech {
                 segments.push(start..end);
             }
             triggered = false;
             temp_end = None;
         }
     }
-    if triggered && samples.saturating_sub(start) > MIN_SPEECH_SAMPLES {
+    if triggered && samples.saturating_sub(start) > min_speech {
         segments.push(start..samples);
     }
 
@@ -91,23 +108,37 @@ fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<R
 }
 
 /// Jarvis: the speech segments (in samples) of a whole clip, scored by a
-/// fresh `scorer`: the same rule long-form chunking cuts at. Mixed capture
-/// finds each source's turns with it.
-pub fn find_speech(scorer: &mut dyn SpeechScorer, audio: &[f32]) -> Result<Vec<Range<usize>>> {
+/// fresh `scorer`: the rule long-form chunking cuts at, keeping speech down
+/// to [`MIN_REPLY_SAMPLES`]. Mixed capture finds each source's turns with
+/// it. Scored in blocks; `None` if `is_cancelled` turns true in between.
+pub fn find_speech(
+    scorer: &mut dyn SpeechScorer,
+    audio: &[f32],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Vec<Range<usize>>>> {
     let frame = scorer.frame_samples();
     assert!(frame > 0, "VAD frame size must be non-zero");
     let whole = audio.len() / frame * frame;
-    let mut probs = if whole > 0 {
-        scorer.score(&audio[..whole])?
-    } else {
-        Vec::new()
-    };
+    let block = SCORE_BLOCK_SAMPLES / frame * frame;
+    let mut probs = Vec::with_capacity(audio.len() / frame + 1);
+    // Blocks of whole frames, so the scorer's state carries on as for one run.
+    for piece in audio[..whole].chunks(block.max(frame)) {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        probs.extend(scorer.score(piece)?);
+    }
     if audio.len() > whole {
         let mut tail = audio[whole..].to_vec();
         tail.resize(frame, 0.0);
         probs.extend(scorer.score(&tail)?);
     }
-    Ok(speech_segments(&probs, frame, audio.len()))
+    Ok(Some(speech_segments_over(
+        &probs,
+        frame,
+        audio.len(),
+        MIN_REPLY_SAMPLES,
+    )))
 }
 
 /// A place a chunk may end: the middle of a pause.
@@ -560,13 +591,68 @@ mod tests {
             calls: 0,
             fail_on: None,
         };
-        let segments = find_speech(&mut scorer, &clip).unwrap();
+        let never = || false;
+        let segments = find_speech(&mut scorer, &clip, &never).unwrap().unwrap();
         assert_eq!(segments.len(), 2, "{segments:?}");
         assert_eq!(segments[0].start, 0);
         assert!(segments[0].end > s(1.0) && segments[0].end < s(1.1));
         assert!(segments[1].start > s(1.9) && segments[1].start < s(2.0));
         assert_eq!(segments[1].end, clip.len());
-        assert!(find_speech(&mut scorer, &[]).unwrap().is_empty());
+        assert!(find_speech(&mut scorer, &[], &never)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn finding_speech_keeps_short_replies() {
+        // A 150 ms "yes" between silences: too short to place a chunk cut
+        // by, but it is all a turn has.
+        let mut clip = vec![0.0; s(1.0)];
+        clip.extend(vec![1.0; s(0.15)]);
+        clip.extend(vec![0.0; s(1.0)]);
+        let mut scorer = ScriptedScorer {
+            scored: Arc::default(),
+            calls: 0,
+            fail_on: None,
+        };
+        let segments = find_speech(&mut scorer, &clip, &|| false).unwrap().unwrap();
+        assert_eq!(segments.len(), 1, "{segments:?}");
+        // Chunking's rule would drop it.
+        let probs: Vec<f32> = clip.chunks(FRAME).map(|frame| frame[0]).collect();
+        assert!(speech_segments(&probs, FRAME, clip.len()).is_empty());
+    }
+
+    #[test]
+    fn finding_speech_scores_in_blocks_and_stops_on_a_cancel() {
+        let clip = clip(&probs_with_pauses(25.0, &[(12.0, 13.0)]));
+        let mut scorer = ScriptedScorer {
+            scored: Arc::default(),
+            calls: 0,
+            fail_on: None,
+        };
+        let segments = find_speech(&mut scorer, &clip, &|| false).unwrap().unwrap();
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        assert!(scorer.calls >= 3, "scored in {} calls", scorer.calls);
+        // The same speech as scoring it in one go.
+        let mut probs = Vec::new();
+        for frame in clip.chunks(FRAME) {
+            probs.push(frame[0]);
+        }
+        assert_eq!(
+            segments,
+            speech_segments_over(&probs, FRAME, clip.len(), MIN_REPLY_SAMPLES)
+        );
+        // A cancel stops it before the next block.
+        let checks = std::cell::Cell::new(0);
+        let cancel_after_one = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        assert_eq!(
+            find_speech(&mut scorer, &clip, &cancel_after_one).unwrap(),
+            None
+        );
     }
 
     /// Audio whose every frame holds its own probability.

@@ -317,18 +317,13 @@ impl TranscriptionJobManager {
             percent: Cell::new(0),
         };
         // Jarvis: a Mixed recording (stereo: microphone, system audio) is
-        // transcribed per source again, locally like every retry.
+        // transcribed per source again, each turn like any other retry.
         let transcription = if let [mic, system] = &mut channels[..] {
             let tracks = SourceTracks {
                 mic: std::mem::take(mic),
                 system: std::mem::take(system),
             };
-            match tauri::async_runtime::block_on(
-                tm.transcribe_sources(tracks, false, || cancelled.load(Ordering::Acquire)),
-            ) {
-                Err(_) if cancelled.load(Ordering::Acquire) => None,
-                result => Some(result?),
-            }
+            tm.transcribe_sources_in_background(tracks, &control)?
         } else {
             let samples = if channels.len() == 1 {
                 channels.remove(0)
