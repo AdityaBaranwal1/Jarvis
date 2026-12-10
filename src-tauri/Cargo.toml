@@ -230,6 +230,10 @@ tao-macros = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08
 # Capture Source setting. See vendor/handy-recorder/JARVIS-PATCH.md; drop it
 # when upstream handy-recorder can record output devices.
 handy-recorder = { path = "vendor/handy-recorder" }
+# Jarvis: pulseaudio 0.3.2 (Linux; under handy-cpal and handy-recorder) with its reactor
+# thread woken when the last client handle drops, so a connection used only to look
+# devices up is closed. See vendor/pulseaudio/JARVIS-PATCH.md.
+pulseaudio = { path = "vendor/pulseaudio" }
 
 [dev-dependencies]
 tempfile = "3"

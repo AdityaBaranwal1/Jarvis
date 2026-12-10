@@ -252,11 +252,9 @@ impl Backend for CpalBackend {
                 let monitor = monitor_source_id(host, output_name)?;
                 log::debug!("loopback capture from monitor source {monitor:?}");
                 // On this same connection, which the stream then keeps and
-                // closes. A connection only used to look the monitor up
-                // would stay open for good (the pulseaudio crate's reactor
-                // thread only notices its last handle is gone on a server
-                // message, and none comes): one per recording, until the
-                // server refuses new clients.
+                // closes: one connection, not a second one per recording.
+                // (One only used for the lookup used to stay open for good;
+                // see src-tauri/vendor/pulseaudio/JARVIS-PATCH.md.)
                 return open_input(host, Some(&monitor), resolve_started);
             }
             // Only WASAPI and CoreAudio (macOS 14.6+) record what an output

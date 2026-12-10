@@ -81,12 +81,13 @@ Known limits / next steps:
   microphone drives it).
 - cpal 0.19 drops implicit loopback from `build_input_stream`; move `open_loopback` to its
   explicit loopback API when handy-cpal updates.
-- Other PulseAudio connections used only for lookups (`list_input_devices`,
-  `output_device_names`) are probably left behind the same way, one per call; the app caches
-  the device it resolves, so that is per settings visit, not per recording. A real fix belongs
-  in handy-cpal (or the `pulseaudio` crate): wake or shut down the reactor when the `Host` drops.
-- A removed source's stream is still moved before the watch notices (up to about 150 ms of the
-  wrong source). `PA_STREAM_DONT_MOVE` would stop the move itself, but needs handy-cpal patched.
+- Other PulseAudio connections used only for lookups (device lists, an open that fails because
+  the output was unplugged, the backend's start) were left behind the same way. The vendored
+  `pulseaudio` crate (`src-tauri/vendor/pulseaudio`, see its JARVIS-PATCH.md) now closes a
+  connection once its last handle drops, which covers them all.
+- A removed source's stream is still moved before the watch notices: about 100 ms plus a
+  lookup round trip plus up to the watchdog's 50 ms tick of the wrong source, longer on a busy
+  server. `PA_STREAM_DONT_MOVE` would stop the move itself, but needs handy-cpal patched.
 
 To update: copy the new crates.io version here (e.g. from
 `~/.cargo/registry/src/*/handy-recorder-X.Y.Z`), re-apply the hunks above (the diff between
