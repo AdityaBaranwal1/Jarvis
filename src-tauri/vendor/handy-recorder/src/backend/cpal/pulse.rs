@@ -18,8 +18,11 @@ use pulseaudio::{ClientError, protocol::PulseError};
 
 use crate::backend::{BackendError, BackendErrorKind};
 
-/// How often the watch looks the source up.
-const LOOKUP_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the watch looks the source up. Jarvis patch: 100 ms (was 1 s).
+/// A removed source's stream is moved at once, often onto the microphone,
+/// and until the watch notices, that copy of the microphone is recorded
+/// as the system audio of a Mixed recording.
+const LOOKUP_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Power of two at or above 20 ms. The default is seconds-long fragments;
 /// smaller ones drop PipeWire's whole-graph quantum and cost power.

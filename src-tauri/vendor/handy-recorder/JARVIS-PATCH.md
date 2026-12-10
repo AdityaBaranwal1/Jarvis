@@ -26,6 +26,12 @@ What changed (every hunk is marked `Jarvis patch`):
     else the "Monitor of <sink>" source). Other hosts off Windows and macOS (ALSA, JACK) get
     `DeviceNotAvailable`: an input stream on an output device there opens its capture side,
     i.e. a microphone, not what it plays.
+  - The input-opening tail of `open_device` is the free function `open_input(host, id,
+    resolve_started)`, and the monitor source opens through it on the PulseAudio connection
+    that looked it up. Opening it through `open_device` again made a second connection and
+    left the first behind for good: the `pulseaudio` crate's reactor thread only notices its
+    last handle is gone when a server message wakes it, and a connection used only for
+    lookups gets none (one leaked client per System or Mixed recording).
   - `open_loopback` opens an output device at its default output format. CPAL builds an input
     stream on an output device as a WASAPI loopback stream (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
     The default output resolves to its concrete endpoint (cpal's virtual default is
@@ -55,6 +61,9 @@ What changed (every hunk is marked `Jarvis patch`):
   source's streams to another source, often the microphone, which would otherwise come back
   as a second copy of it. No allocation, locks or
   logging in any audio-thread callback. Unit tests at the bottom of the file.
+- `src/backend/cpal/pulse.rs`: `LOOKUP_INTERVAL` 100 ms (was 1 s). The server moves a removed
+  source's stream at once, often onto the microphone; until the watch notices, that copy of
+  the microphone is recorded as a Mixed recording's system audio.
 
 Known limits / next steps:
 
@@ -72,6 +81,12 @@ Known limits / next steps:
   microphone drives it).
 - cpal 0.19 drops implicit loopback from `build_input_stream`; move `open_loopback` to its
   explicit loopback API when handy-cpal updates.
+- Other PulseAudio connections used only for lookups (`list_input_devices`,
+  `output_device_names`) are probably left behind the same way, one per call; the app caches
+  the device it resolves, so that is per settings visit, not per recording. A real fix belongs
+  in handy-cpal (or the `pulseaudio` crate): wake or shut down the reactor when the `Host` drops.
+- A removed source's stream is still moved before the watch notices (up to about 150 ms of the
+  wrong source). `PA_STREAM_DONT_MOVE` would stop the move itself, but needs handy-cpal patched.
 
 To update: copy the new crates.io version here (e.g. from
 `~/.cargo/registry/src/*/handy-recorder-X.Y.Z`), re-apply the hunks above (the diff between

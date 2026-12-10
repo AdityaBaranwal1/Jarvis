@@ -251,7 +251,13 @@ impl Backend for CpalBackend {
             if host.id() == cpal::HostId::PulseAudio {
                 let monitor = monitor_source_id(host, output_name)?;
                 log::debug!("loopback capture from monitor source {monitor:?}");
-                return self.open_device(Some(&monitor));
+                // On this same connection, which the stream then keeps and
+                // closes. A connection only used to look the monitor up
+                // would stay open for good (the pulseaudio crate's reactor
+                // thread only notices its last handle is gone on a server
+                // message, and none comes): one per recording, until the
+                // server refuses new clients.
+                return open_input(host, Some(&monitor), resolve_started);
             }
             // Only WASAPI and CoreAudio (macOS 14.6+) record what an output
             // plays through an input stream built on it. Elsewhere (ALSA,
@@ -267,75 +273,86 @@ impl Backend for CpalBackend {
             }
             return open_loopback(host, output_name);
         }
-        let (mut info, device) = match id {
-            Some(id) => enumerate(host, false)?
-                .into_iter()
-                .find(|(info, _)| info.id == id)
-                .ok_or_else(|| {
-                    BackendError::new(
-                        BackendErrorKind::DeviceNotAvailable,
-                        format!("No input device with ID {id:?}"),
-                    )
-                })?,
-            None => {
-                let default = host.default_input_device().ok_or_else(|| {
-                    BackendError::new(
-                        BackendErrorKind::DeviceNotAvailable,
-                        "No input device found",
-                    )
-                })?;
-                let id = default.id().ok();
-                // Open the resolved device, not "default": WASAPI invalidates
-                // a default stream when the user switches.
-                enumerate(host, false)
-                    .ok()
-                    .and_then(|devices| {
-                        devices
-                            .into_iter()
-                            .find(|(_, d)| id.is_some() && d.id().ok() == id)
-                    })
-                    .unwrap_or_else(|| {
-                        let info = InputDevice {
-                            id: id.as_ref().map_or_else(String::new, ToString::to_string),
-                            name: device_name(&default),
-                            occurrence: 0,
-                            backend: host.id().name().to_owned(),
-                            is_default: true,
-                            is_monitor: id.as_ref().is_some_and(is_monitor),
-                            id_is_stable: id.is_some_and(|id| id_is_stable(id.host())),
-                            channels: None,
-                        };
-                        (info, default)
-                    })
-            }
-        };
-
-        log::debug!("resolve_device={:?}", resolve_started.elapsed());
-
-        let config_started = Instant::now();
-        let config = device
-            .default_input_config()
-            .map_err(|e| map_error_during("Failed to fetch preferred config", e))?;
-        log::debug!("fetch_config={:?}", config_started.elapsed());
-
-        let sample_format = map_sample_format(config.sample_format())?;
-
-        info.channels = Some(config.channels());
-
-        Ok(Box::new(CpalOpenDevice {
-            host: host.id(),
-            info,
-            device_id: device.id().ok(),
-            device,
-            config,
-            format: DeviceFormat {
-                sample_rate: config.sample_rate(),
-                channels: config.channels(),
-                sample_format,
-            },
-            loopback: false,
-        }))
+        open_input(host, id, resolve_started)
     }
+}
+
+/// Opens input device `id` (`None`: the default) on `host`. Jarvis patch:
+/// split out of `open_device`, so a loopback's monitor source opens on the
+/// connection that found it.
+fn open_input(
+    host: &cpal::Host,
+    id: Option<&str>,
+    resolve_started: Instant,
+) -> Result<Box<dyn OpenDevice>, BackendError> {
+    let (mut info, device) = match id {
+        Some(id) => enumerate(host, false)?
+            .into_iter()
+            .find(|(info, _)| info.id == id)
+            .ok_or_else(|| {
+                BackendError::new(
+                    BackendErrorKind::DeviceNotAvailable,
+                    format!("No input device with ID {id:?}"),
+                )
+            })?,
+        None => {
+            let default = host.default_input_device().ok_or_else(|| {
+                BackendError::new(
+                    BackendErrorKind::DeviceNotAvailable,
+                    "No input device found",
+                )
+            })?;
+            let id = default.id().ok();
+            // Open the resolved device, not "default": WASAPI invalidates
+            // a default stream when the user switches.
+            enumerate(host, false)
+                .ok()
+                .and_then(|devices| {
+                    devices
+                        .into_iter()
+                        .find(|(_, d)| id.is_some() && d.id().ok() == id)
+                })
+                .unwrap_or_else(|| {
+                    let info = InputDevice {
+                        id: id.as_ref().map_or_else(String::new, ToString::to_string),
+                        name: device_name(&default),
+                        occurrence: 0,
+                        backend: host.id().name().to_owned(),
+                        is_default: true,
+                        is_monitor: id.as_ref().is_some_and(is_monitor),
+                        id_is_stable: id.is_some_and(|id| id_is_stable(id.host())),
+                        channels: None,
+                    };
+                    (info, default)
+                })
+        }
+    };
+
+    log::debug!("resolve_device={:?}", resolve_started.elapsed());
+
+    let config_started = Instant::now();
+    let config = device
+        .default_input_config()
+        .map_err(|e| map_error_during("Failed to fetch preferred config", e))?;
+    log::debug!("fetch_config={:?}", config_started.elapsed());
+
+    let sample_format = map_sample_format(config.sample_format())?;
+
+    info.channels = Some(config.channels());
+
+    Ok(Box::new(CpalOpenDevice {
+        host: host.id(),
+        info,
+        device_id: device.id().ok(),
+        device,
+        config,
+        format: DeviceFormat {
+            sample_rate: config.sample_rate(),
+            channels: config.channels(),
+            sample_format,
+        },
+        loopback: false,
+    }))
 }
 
 fn map_sample_format(format: cpal::SampleFormat) -> Result<SampleFormat, BackendError> {
