@@ -1210,14 +1210,19 @@ impl TranscriptionManager {
         }
         let cancelling = Instant::now();
         let before = sources::power(&tracks.mic);
-        if sources::cancel_echo(&mut tracks.mic, &tracks.system, is_cancelled)? {
-            info!(
+        match sources::cancel_echo(&mut tracks.mic, &tracks.system, is_cancelled)? {
+            sources::EchoCancelling::Done => info!(
                 "Mixed capture: echo cancelled in {}ms (microphone {:+.1} dB)",
                 cancelling.elapsed().as_millis(),
                 sources::change_db(before, sources::power(&tracks.mic))
-            );
-        } else {
-            debug!("Mixed capture: nothing audible played; no echo to cancel");
+            ),
+            sources::EchoCancelling::NoEcho => info!(
+                "Mixed capture: no echo found in {}ms (headphones?); microphone left as is",
+                cancelling.elapsed().as_millis()
+            ),
+            sources::EchoCancelling::NothingPlayed => {
+                debug!("Mixed capture: nothing audible played; no echo to cancel")
+            }
         }
         let speech = |source: Source| -> Option<Vec<std::ops::Range<usize>>> {
             let track = tracks.track(source);
