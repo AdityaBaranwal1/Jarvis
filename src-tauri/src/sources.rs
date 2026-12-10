@@ -75,9 +75,13 @@ const AEC_PAUSE: usize = 50;
 /// After adapting, the canceller has found an echo if its echo return loss
 /// estimate has moved (by more than this, in dB) from where it started.
 /// AEC3 updates it only where its filter has converged on an echo path
-/// (takes out at least half of what the microphone hears), which with
-/// headphones doesn't happen; once is enough to move it about 0.5 dB.
-const AEC_FOUND_ERL: f64 = 0.1;
+/// (takes out at least half of what the microphone hears), each time 10%
+/// of the way from its start (-30 dB): 0.46 dB once, 0.92 twice, 1.37
+/// three times. Real echo moves it 4 to 50 dB (a faint one, 46 dB under
+/// the speakers, over a little room noise: 1.37). On real speech with
+/// headphones it converged once by chance in about one take in seven, and
+/// then took out part of a quiet voice, so it takes three.
+const AEC_FOUND_ERL: f64 = 1.15;
 
 /// Envelope resolution for the echo checks: 20 ms.
 const ENV_FRAME: usize = RATE / 50;
@@ -1284,15 +1288,26 @@ mod tests {
 
     #[test]
     fn faint_echo_is_found_too() {
-        // The speakers playing most of every second, heard 46 dB down, and
-        // the user talking from 6 to 9 s.
+        // The speakers playing most of every second, heard 46 dB down over
+        // a little room hiss, and the user talking from 6 to 9 s: cancelled
+        // down to the hiss.
         let system = every_second(&bursts(12.0, 7), 0.7);
         let echo = echo_of(&system, 0.06, 0.005);
         let voice = only(&louder(&bursts(12.0, 3), 0.3), span(6.0, 9.0));
-        let mic: Vec<f32> = echo.iter().zip(&voice).map(|(e, v)| e + v).collect();
-        let removed = drops(&mic, &cancelled(&mic, &system), 0.0, 6.0, 1.0);
-        println!("faint echo down {removed:.1?}");
-        assert!(removed.iter().all(|&r| r > 15.0), "{removed:?}");
+        let mic = microphone(&[&echo, &voice]);
+        let cleaned = cancelled(&mic, &system);
+        let hiss_only = microphone(&[&voice]);
+        let removed = drops(&mic, &cleaned, 0.0, 6.0, 1.0);
+        let above_hiss = drops(&cleaned, &hiss_only, 0.0, 6.0, 1.0);
+        println!("faint echo down {removed:.1?}, then above the hiss by {above_hiss:.1?}");
+        assert!(removed.iter().all(|&r| r > 8.0), "{removed:?}");
+        assert!(above_hiss.iter().all(|&r| r < 3.0), "{above_hiss:?}");
+        // With nothing else on the microphone, the same echo converges the
+        // filter only once: as little as a chance likeness of the user's
+        // voice to the speakers did on headphones. Left as it is (any echo
+        // turn is left to the text backstop).
+        let bare: Vec<f32> = echo.iter().zip(&voice).map(|(e, v)| e + v).collect();
+        assert_no_echo(&bare, &system);
     }
 
     #[test]
