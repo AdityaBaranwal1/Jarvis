@@ -466,7 +466,7 @@
       },
       "captureSource": {
         "title": "Capture Source",
-        "description": "What to transcribe: your microphone, the audio playing on this PC (e.g. the other person on a call), or both mixed together.",
+        "description": "What to transcribe: your microphone, the audio playing on this PC (e.g. the other person on a call), or both: each is transcribed on its own and put back in time order.",
         "placeholder": "Capture source",
         "options": {
           "microphone": "Microphone",
@@ -482,6 +482,10 @@
         "loading": "Loading...",
         "default": "Default",
         "error": "Couldn't change the system audio device: {{error}}"
+      },
+      "speakerLabels": {
+        "label": "Label Speakers",
+        "description": "Start each change of speaker on a new line with \"Me:\" (your microphone) or \"Them:\" (the system audio). Off: one run of text, in the order it was said."
       }
     },
     "advanced": {

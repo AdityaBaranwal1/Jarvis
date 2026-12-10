@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { commands, type AudioDevice, type CaptureSource } from "@/bindings";
+import { useSettings } from "../../hooks/useSettings";
 import { Dropdown } from "../ui/Dropdown";
 import { SettingContainer } from "../ui/SettingContainer";
+import { ToggleSwitch } from "../ui/ToggleSwitch";
 
 interface CaptureSourceSelectorProps {
   descriptionMode?: "inline" | "tooltip";
@@ -16,14 +18,18 @@ const DEFAULT_DEVICE = "default";
 type Control = "captureSource" | "systemAudioDevice";
 
 /**
- * Jarvis: what a recording captures (microphone, the PC's own audio, or both
- * mixed) and, for the latter two, which output device to record. A change is
- * refused while recording and rolled back if the device can't be opened; the
- * error shows under the control and the shown state is re-read from the app.
+ * Jarvis: what a recording captures (microphone, the PC's own audio, or both,
+ * each transcribed on its own) and, for the latter two, which output device
+ * to record; in Mixed mode, whether the speakers are labelled. A source or
+ * device change is refused while recording and rolled back if the device
+ * can't be opened; the error shows under the control and the shown state is
+ * re-read from the app.
  */
 export const CaptureSourceSelector: React.FC<CaptureSourceSelectorProps> =
   React.memo(({ descriptionMode = "tooltip", grouped = false }) => {
     const { t } = useTranslation();
+    const { getSetting, updateSetting, isUpdating } = useSettings();
+    const speakerLabels = getSetting("mixed_speaker_labels") ?? true;
     const [source, setSource] = useState<CaptureSource>("microphone");
     const [systemDevice, setSystemDevice] = useState<string>(DEFAULT_DEVICE);
     const [systemDevices, setSystemDevices] = useState<AudioDevice[]>([]);
@@ -164,6 +170,20 @@ export const CaptureSourceSelector: React.FC<CaptureSourceSelectorProps> =
               {errorFor("systemAudioDevice")}
             </div>
           </SettingContainer>
+        )}
+
+        {source === "mixed" && (
+          <ToggleSwitch
+            checked={speakerLabels}
+            onChange={(enabled) =>
+              updateSetting("mixed_speaker_labels", enabled)
+            }
+            isUpdating={isUpdating("mixed_speaker_labels")}
+            label={t("settings.sound.speakerLabels.label")}
+            description={t("settings.sound.speakerLabels.description")}
+            descriptionMode={descriptionMode}
+            grouped={grouped}
+          />
         )}
       </>
     );

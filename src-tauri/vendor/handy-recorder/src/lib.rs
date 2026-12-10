@@ -67,7 +67,7 @@ pub const LOOPBACK_PREFIX: &str = "loopback:";
 
 /// Jarvis patch: a `RecorderConfig::device` of `mixed_device_id(mic, output)`
 /// records the microphone and the output device's loopback (as for
-/// [`LOOPBACK_PREFIX`]) summed into one mono stream. See
+/// [`LOOPBACK_PREFIX`]) as one two-channel stream: microphone, system audio. See
 /// `backend/cpal/mixed.rs`.
 pub const MIXED_PREFIX: &str = "mixed:";
 

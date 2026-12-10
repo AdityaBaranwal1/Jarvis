@@ -20,8 +20,8 @@ What changed (every hunk is marked `Jarvis patch`):
   ALSA, whose names differ from PulseAudio's).
 - `src/backend/cpal/mod.rs`:
   - `open_device` routes a mixed ID to `mixed::open` (opening the microphone and the loopback
-    through `open_device` itself; if the loopback can't be opened it returns the microphone
-    alone and counts a system failure), and a loopback ID to `open_loopback`, or on
+    through `open_device` itself; if the loopback can't be opened it opens a Mixed device with
+    a silent system channel and counts a system failure), and a loopback ID to `open_loopback`, or on
     PulseAudio/PipeWire to the output's monitor source (`monitor_source_id`: `<sink>.monitor`,
     else the "Monitor of <sink>" source). Other hosts off Windows and macOS (ALSA, JACK) get
     `DeviceNotAvailable`: an input stream on an output device there opens its capture side,
@@ -37,20 +37,23 @@ What changed (every hunk is marked `Jarvis patch`):
     watchdog (5 s stall / 10 s no audio) would take for a dead device; rendering silence keeps
     packets of silence coming. Loopback streams go through 0.1.2's
     `wasapi::build_with_headroom` like microphones (500 ms buffer, default-buffer fallback).
-- `src/backend/cpal/mixed.rs` (new): the Mixed device. The microphone is the clock: each
-  microphone callback emits its own span plus whatever system audio arrived (silence if none),
-  both upsampled (linear) to the higher of the two rates; system audio at -6 dB, the sum
-  soft-clipped. System audio crosses threads through an `rtrb` queue; what is queued beyond the
+- `src/backend/cpal/mixed.rs` (new): the Mixed device, two channels: 0 = microphone,
+  1 = system audio, both at unity gain (the app transcribes each separately;
+  `Channels::MixToMono` averages them). The microphone is the clock: each microphone callback
+  emits its own span, each frame paired with the system audio that arrived (silence if none),
+  both upsampled (linear) to the higher of the two rates. System audio crosses threads through
+  an `rtrb` queue; what is queued beyond the
   current microphone block's own span is lag, trimmed back to 40 ms when it exceeds 150 ms
   (clock drift, late start), and the queue is re-primed to 40 ms after running dry. A system
   audio stream that fails to start, or fails later, leaves the recording running on the
-  microphone (`NoStream` stands in for one that never started): its error callback only
+  microphone and a silent system channel (`NoStream` stands in for one that never started,
+  or was never opened): its error callback only
   sets atomics (failed flag, xrun count, and the process-wide `mixed_system_failures` counter
   the app watches to rebuild the recorder before its next recording), reported from the
   watchdog thread; the microphone owns the engine's error callback. Once failed, the system
   stream's audio is dropped on both sides even if it keeps arriving: PulseAudio moves a removed
-  source's streams to another source, often the microphone, which would otherwise be mixed in
-  twice (an echo). No allocation, locks or
+  source's streams to another source, often the microphone, which would otherwise come back
+  as a second copy of it. No allocation, locks or
   logging in any audio-thread callback. Unit tests at the bottom of the file.
 
 Known limits / next steps:
@@ -60,7 +63,8 @@ Known limits / next steps:
   build >= 20348) would exclude it, deliver silence natively and follow default-device and
   Bluetooth hands-free switches.
 - No echo cancellation: with speakers (not headphones) the microphone also hears the system
-  audio. `sonora` (BSD-3, pure-Rust WebRTC AEC3) with the loopback as reference would fix it.
+  audio (the app drops microphone speech that only echoes it). `sonora` (BSD-3, pure-Rust
+  WebRTC AEC3) with the loopback as reference would remove it at the source.
 - Mixed averages the microphone's channels (the channel selection doesn't apply).
 - If the Windows keep-alive render stream can't be started (logged as a warning), a System
   recording made while nothing plays can still hit the watchdog; Mixed is unaffected (the

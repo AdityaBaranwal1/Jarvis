@@ -7,6 +7,7 @@ use crate::audio_toolkit::{
     constants,
     vad::{VadFrame, VoiceActivityDetector},
 };
+use crate::sources::SourceTracks;
 
 /// How 16 kHz mono frames should be filtered for one recording session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,9 @@ pub type AudioFrameCallback = Arc<dyn Fn(&[f32]) + Send + Sync + 'static>;
 pub struct CapturedAudio {
     /// 16 kHz mono samples that passed the VAD policy.
     pub samples: Vec<f32>,
+    /// Jarvis: a Mixed recording (two-channel chunks) keeps both channels
+    /// instead, whole (the VAD policy doesn't apply); `samples` is empty.
+    pub sources: Option<SourceTracks>,
     /// Every sample received (pre-VAD) was exactly zero, e.g. a muted mic.
     /// False when no audio arrived at all.
     pub input_silent: bool,
@@ -91,8 +95,16 @@ pub struct CaptureSink {
     /// counts; readiness is not speech.
     ready: Option<mpsc::Sender<()>>,
     samples: Vec<f32>,
+    /// Jarvis: the microphone and system channels of a Mixed recording.
+    sources: Option<SourceTracks>,
+    /// Jarvis: a Mixed chunk averaged for the level meter.
+    mix: Vec<f32>,
     heard_sound: bool,
 }
+
+/// Jarvis: chunks with this many channels are a Mixed recording: microphone,
+/// then system audio (handy-recorder's Mixed device).
+const SOURCE_CHANNELS: u16 = 2;
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
 const VISUALIZER_WINDOW: usize = 512;
@@ -127,6 +139,8 @@ impl CaptureSink {
             on_audio,
             ready: Some(ready),
             samples: Vec::new(),
+            sources: None,
+            mix: Vec::new(),
             heard_sound: false,
         }
     }
@@ -157,6 +171,7 @@ impl CaptureSink {
         }
         CapturedAudio {
             samples: self.samples,
+            sources: self.sources,
             // `ready` is spent on the first chunk, so `None` means audio came.
             input_silent: self.ready.is_none() && !self.heard_sound,
             vad: self.vad,
@@ -176,6 +191,23 @@ impl Sink for CaptureSink {
         }
         if !self.heard_sound && !chunk.is_digital_silence() {
             self.heard_sound = true;
+        }
+
+        // Jarvis: a Mixed recording keeps both channels whole; each source is
+        // cut into speech and transcribed on its own afterwards.
+        if chunk.channels == SOURCE_CHANNELS {
+            let frames = &chunk.samples[..chunk.valid_frames * usize::from(SOURCE_CHANNELS)];
+            let tracks = self.sources.get_or_insert_with(SourceTracks::default);
+            self.mix.clear();
+            for frame in frames.chunks_exact(usize::from(SOURCE_CHANNELS)) {
+                tracks.mic.push(frame[0]);
+                tracks.system.push(frame[1]);
+                self.mix.push(0.5 * (frame[0] + frame[1]));
+            }
+            if let Some(levels) = self.visualizer.feed(&self.mix) {
+                (self.on_levels)(levels);
+            }
+            return;
         }
 
         // Mono by construction: the recorder mixes down or picks one channel.

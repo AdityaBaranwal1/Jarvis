@@ -8,7 +8,7 @@ Forked from [Handy](https://github.com/cjpais/Handy); rebuilt on Handy v0.10.3 o
 ## Features
 
 - Local speech-to-text via Parakeet, Whisper, Canary, Qwen3-ASR, Cohere, Moonshine and more (GGUF models through transcribe.cpp, CPU or Vulkan GPU — AMD and NVIDIA both work)
-- Capture source: microphone, the audio playing on this PC (WASAPI loopback; the output's monitor source on PulseAudio/PipeWire), or both mixed — Settings → General → Sound
+- Capture source: microphone, the audio playing on this PC (WASAPI loopback; the output's monitor source on PulseAudio/PipeWire), or both: each transcribed on its own and labelled "Me:" / "Them:" — Settings → General → Sound
 - Optional remote transcription: an OpenAI-compatible `/audio/transcriptions` server (Settings → Advanced → Transcription), falling back to the local model when it fails
 - Push-to-talk or toggle mode with configurable hotkeys
 - LLM post-processing (OpenAI, Groq, Anthropic, Cerebras, OpenRouter, or custom provider), with the connection pre-warmed while you speak
@@ -72,7 +72,8 @@ a new branch either `git merge vX.Y.Z`, or start from `vX.Y.Z` and cherry-pick t
 - Windows mute while recording by volume attenuation
 - the post-processing connection pre-warm (`llm_client::prewarm_connection`)
 - the capture source (vendored `handy-recorder` with loopback and mixed-capture patches,
-  `src-tauri/vendor/handy-recorder/JARVIS-PATCH.md` — re-vendor it when upstream bumps the crate)
+  `src-tauri/vendor/handy-recorder/JARVIS-PATCH.md` — re-vendor it when upstream bumps the crate);
+  each Mixed source transcribed on its own and interleaved by time (`src-tauri/src/sources.rs`)
 - optional remote transcription (`src-tauri/src/remote_stt.rs`)
 - dropped upstream-only files (CI workflows, flake, contributing docs, sponsor images)
 

@@ -286,7 +286,8 @@ impl ModelUnloadTimeout {
 
 /// Jarvis: what a recording captures. `System` records what an output device
 /// plays (WASAPI loopback, or its monitor source on PulseAudio/PipeWire);
-/// `Mixed` records the microphone and that output together.
+/// `Mixed` records the microphone and that output together, each transcribed
+/// on its own and put back in time order (see `crate::sources`).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureSource {
@@ -547,6 +548,11 @@ pub struct AppSettings {
     pub capture_source: CaptureSource,
     #[serde(default)]
     pub selected_system_audio_device: Option<String>,
+    /// Jarvis: a Mixed recording starts each change of speaker on a new line,
+    /// "Me: " (the microphone) or "Them: " (the system audio); off, the
+    /// voices are joined as plain text in time order.
+    #[serde(default = "default_mixed_speaker_labels")]
+    pub mixed_speaker_labels: bool,
     #[serde(default = "default_translate_to_english")]
     pub translate_to_english: bool,
     #[serde(default = "default_selected_language")]
@@ -702,6 +708,10 @@ fn default_always_on_microphone() -> bool {
 
 fn default_translate_to_english() -> bool {
     false
+}
+
+fn default_mixed_speaker_labels() -> bool {
+    true
 }
 
 fn default_start_hidden() -> bool {
@@ -1139,6 +1149,7 @@ pub fn get_default_settings() -> AppSettings {
         selected_output_device: None,
         capture_source: CaptureSource::default(),
         selected_system_audio_device: None,
+        mixed_speaker_labels: default_mixed_speaker_labels(),
         translate_to_english: false,
         selected_language: "auto".to_string(),
         overlay_position: default_overlay_position(),

@@ -697,6 +697,16 @@ pub fn change_translate_to_english_setting(app: AppHandle, enabled: bool) -> Res
     Ok(())
 }
 
+/// Jarvis: label a Mixed recording's speakers ("Me:"/"Them:" lines).
+#[tauri::command]
+#[specta::specta]
+pub fn change_mixed_speaker_labels_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.mixed_speaker_labels = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn change_selected_language_setting(app: AppHandle, language: String) -> Result<(), String> {

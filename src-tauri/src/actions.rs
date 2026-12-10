@@ -2,7 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::VadPolicy;
-use crate::managers::audio::{recording_notice_code, AudioRecordingManager};
+use crate::managers::audio::{recording_notice_code, AudioRecordingManager, RecordedAudio};
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::policy::{live_decode, LiveDecode, ModelTraits};
@@ -611,13 +611,17 @@ impl ShortcutAction for TranscribeAction {
         // for live streaming decisions. Unknown support is represented as false
         // until the model registry is updated by discovery or runtime load.
         // Jarvis: remote transcription sends the whole recording at the end,
-        // so no live decode (it would need the local model loaded).
+        // so no live decode (it would need the local model loaded). Nor does
+        // Mixed capture: each source is cut into turns and transcribed after
+        // the recording, from both channels kept whole (so no VAD here).
+        let per_source = settings.capture_source == CaptureSource::Mixed;
         let model_supports_streaming = !remote
+            && !per_source
             && selected_model_info
                 .as_ref()
                 .map(|m| m.supports_streaming)
                 .unwrap_or(false);
-        let vad_policy = if !settings.vad_enabled {
+        let vad_policy = if !settings.vad_enabled || per_source {
             VadPolicy::Disabled
         } else if model_supports_streaming {
             VadPolicy::Streaming
@@ -634,7 +638,10 @@ impl ShortcutAction for TranscribeAction {
         // Jarvis: no live decode at all in remote mode, not even long-form
         // chunking: the worker would decode locally (and stream-route the
         // result) with whatever model is loaded.
-        if !remote && live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
+        if !remote
+            && !per_source
+            && live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None
+        {
             tm.start_stream();
         }
         let plan_elapsed = plan_started.elapsed();
@@ -800,14 +807,14 @@ impl ShortcutAction for TranscribeAction {
             );
 
             let stop_recording_time = Instant::now();
-            if let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) {
+            if let Some(recorded) = rm.stop_recording(&binding_id, cancel_generation) {
                 // Read now: by the time transcribing ends, another take may
                 // have replaced it.
                 let input_silent = rm.last_input_silent();
                 debug!(
                     "Recording stopped and samples retrieved in {:?}, sample count: {}",
                     stop_recording_time.elapsed(),
-                    samples.len()
+                    recorded.frames()
                 );
 
                 if rm.was_cancelled_since(cancel_generation) {
@@ -818,7 +825,7 @@ impl ShortcutAction for TranscribeAction {
                     return;
                 }
 
-                if samples.is_empty() {
+                if recorded.frames() == 0 {
                     debug!("Recording produced no audio samples; skipping persistence");
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
@@ -826,32 +833,55 @@ impl ShortcutAction for TranscribeAction {
                     finish_without_text(&ah, input_silent, 0, stop_time);
                 } else {
                     // Save WAV concurrently with transcription
-                    let sample_count = samples.len();
+                    let sample_count = recorded.frames();
                     let file_name = format!("jarvis-{}.wav", chrono::Utc::now().timestamp());
                     let wav_path = hm.recordings_dir().join(&file_name);
                     let wav_path_for_verify = wav_path.clone();
-                    let samples_for_wav = samples.clone();
-                    let wav_handle = tauri::async_runtime::spawn_blocking(move || {
-                        crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
-                    });
+                    // Jarvis: a Mixed recording is saved in stereo (microphone
+                    // left, system audio right), every sample of both.
+                    let (wav_handle, wav_samples) = match &recorded {
+                        RecordedAudio::Mono(samples) => {
+                            let samples_for_wav = samples.clone();
+                            let handle = tauri::async_runtime::spawn_blocking(move || {
+                                crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
+                            });
+                            (handle, sample_count)
+                        }
+                        RecordedAudio::Sources(tracks) => {
+                            let tracks = tracks.clone();
+                            let handle = tauri::async_runtime::spawn_blocking(move || {
+                                crate::audio_toolkit::save_stereo_wav_file(
+                                    &wav_path,
+                                    &tracks.mic,
+                                    &tracks.system,
+                                )
+                            });
+                            (handle, 2 * sample_count)
+                        }
+                    };
 
                     // Transcribe concurrently with WAV save: the live decode's
                     // result when it has one (all audio was already fed to it),
                     // otherwise a batch run of the samples. A cancel is surfaced
-                    // as an error, so it never starts a batch run.
+                    // as an error, so it never starts a batch run. Jarvis: a
+                    // Mixed recording is transcribed per source.
                     let transcription_time = Instant::now();
-                    let transcription_result = tm
-                        .transcribe_recording_auto(samples, || {
-                            rm.was_cancelled_since(cancel_generation)
-                        })
-                        .await;
+                    let is_cancelled = || rm.was_cancelled_since(cancel_generation);
+                    let transcription_result = match recorded {
+                        RecordedAudio::Mono(samples) => {
+                            tm.transcribe_recording_auto(samples, is_cancelled).await
+                        }
+                        RecordedAudio::Sources(tracks) => {
+                            tm.transcribe_sources(tracks, true, is_cancelled).await
+                        }
+                    };
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
                         Ok(Ok(())) => {
                             match crate::audio_toolkit::verify_wav_file(
                                 &wav_path_for_verify,
-                                sample_count,
+                                wav_samples,
                             ) {
                                 Ok(()) => true,
                                 Err(e) => {

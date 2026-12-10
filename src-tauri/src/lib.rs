@@ -28,6 +28,7 @@ mod secure_input;
 mod settings;
 mod shortcut;
 mod signal_handle;
+mod sources;
 mod system_languages;
 mod transcription_coordinator;
 mod transcription_hook;
@@ -702,6 +703,7 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_start_hidden_setting,
             shortcut::change_autostart_setting,
             shortcut::change_translate_to_english_setting,
+            shortcut::change_mixed_speaker_labels_setting,
             shortcut::change_selected_language_setting,
             shortcut::change_spoken_languages_setting,
             shortcut::change_overlay_position_setting,

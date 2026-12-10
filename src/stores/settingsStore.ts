@@ -161,6 +161,8 @@ const settingUpdaters: {
     ),
   recording_retention_period: (value) =>
     commands.updateRecordingRetentionPeriod(value as string),
+  mixed_speaker_labels: (value) =>
+    commands.changeMixedSpeakerLabelsSetting(value as boolean),
   translate_to_english: (value) =>
     commands.changeTranslateToEnglishSetting(value as boolean),
   selected_language: (value) =>

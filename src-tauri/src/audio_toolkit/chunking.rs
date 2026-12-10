@@ -90,6 +90,26 @@ fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<R
     segments
 }
 
+/// Jarvis: the speech segments (in samples) of a whole clip, scored by a
+/// fresh `scorer`: the same rule long-form chunking cuts at. Mixed capture
+/// finds each source's turns with it.
+pub fn find_speech(scorer: &mut dyn SpeechScorer, audio: &[f32]) -> Result<Vec<Range<usize>>> {
+    let frame = scorer.frame_samples();
+    assert!(frame > 0, "VAD frame size must be non-zero");
+    let whole = audio.len() / frame * frame;
+    let mut probs = if whole > 0 {
+        scorer.score(&audio[..whole])?
+    } else {
+        Vec::new()
+    };
+    if audio.len() > whole {
+        let mut tail = audio[whole..].to_vec();
+        tail.resize(frame, 0.0);
+        probs.extend(scorer.score(&tail)?);
+    }
+    Ok(speech_segments(&probs, frame, audio.len()))
+}
+
 /// A place a chunk may end: the middle of a pause.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CutCandidate {
@@ -527,6 +547,26 @@ mod tests {
 
     fn chunker() -> (Chunker, Counts) {
         scripted(None)
+    }
+
+    #[test]
+    fn finds_the_speech_in_a_whole_clip() {
+        // Speech, 1 s of silence, speech again, ending mid-frame.
+        let mut clip = vec![1.0; s(1.0)];
+        clip.extend(vec![0.0; s(1.0)]);
+        clip.extend(vec![1.0; s(0.5) + FRAME / 2]);
+        let mut scorer = ScriptedScorer {
+            scored: Arc::default(),
+            calls: 0,
+            fail_on: None,
+        };
+        let segments = find_speech(&mut scorer, &clip).unwrap();
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        assert_eq!(segments[0].start, 0);
+        assert!(segments[0].end > s(1.0) && segments[0].end < s(1.1));
+        assert!(segments[1].start > s(1.9) && segments[1].start < s(2.0));
+        assert_eq!(segments[1].end, clip.len());
+        assert!(find_speech(&mut scorer, &[]).unwrap().is_empty());
     }
 
     /// Audio whose every frame holds its own probability.

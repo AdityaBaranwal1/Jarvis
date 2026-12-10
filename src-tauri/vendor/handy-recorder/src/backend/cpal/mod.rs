@@ -225,18 +225,20 @@ impl Backend for CpalBackend {
             let mic = self.open_device(microphone)?;
             let loopback = format!("{}{output_name}", crate::LOOPBACK_PREFIX);
             // Without the system side (output unplugged, no default output),
-            // record the microphone alone rather than nothing; counted as a
-            // failure so the app retries on its next recording.
-            return Ok(match self.open_device(Some(&loopback)) {
-                Ok(sys) => mixed::open(id.unwrap_or_default(), mic, sys),
+            // record the microphone with a silent system channel rather than
+            // nothing; counted as a failure so the app retries on its next
+            // recording.
+            let sys = match self.open_device(Some(&loopback)) {
+                Ok(sys) => Some(sys),
                 Err(e) => {
                     log::warn!(
                         "mixed capture: system audio unavailable ({e}); recording the microphone only"
                     );
                     mixed::note_system_failure();
-                    mic
+                    None
                 }
-            });
+            };
+            return Ok(mixed::open(id.unwrap_or_default(), mic, sys));
         }
         let resolve_started = Instant::now();
         let host = self.host()?;

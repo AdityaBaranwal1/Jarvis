@@ -17,12 +17,13 @@ use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::actions::process_transcription_output;
-use crate::audio_toolkit::{decode_audio_file, read_wav_samples, save_wav_file};
+use crate::audio_toolkit::{decode_audio_file, read_wav_channels, read_wav_samples, save_wav_file};
 use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::managers::transcription::{
     panic_payload_message, ChunkControl, Transcription, TranscriptionManager,
 };
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::sources::SourceTracks;
 
 /// How often a waiting chunk checks whether dictation has finished.
 const DICTATION_POLL: Duration = Duration::from_millis(200);
@@ -303,9 +304,9 @@ impl TranscriptionJobManager {
         let tm = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
         let entry = tauri::async_runtime::block_on(hm.get_entry_by_id(entry_id))?
             .ok_or_else(|| anyhow!("History entry {} not found", entry_id))?;
-        let samples = read_wav_samples(hm.get_audio_file_path(&entry.file_name))
+        let mut channels = read_wav_channels(hm.get_audio_file_path(&entry.file_name))
             .map_err(|e| anyhow!("Failed to load audio: {}", e))?;
-        if samples.is_empty() {
+        if channels.first().is_none_or(Vec::is_empty) {
             return Err(anyhow!("Recording has no audio samples"));
         }
 
@@ -315,8 +316,28 @@ impl TranscriptionJobManager {
             cancelled,
             percent: Cell::new(0),
         };
-        let Some(Transcription { text, language }) = tm.transcribe_in_chunks(samples, &control)?
-        else {
+        // Jarvis: a Mixed recording (stereo: microphone, system audio) is
+        // transcribed per source again, locally like every retry.
+        let transcription = if let [mic, system] = &mut channels[..] {
+            let tracks = SourceTracks {
+                mic: std::mem::take(mic),
+                system: std::mem::take(system),
+            };
+            match tauri::async_runtime::block_on(
+                tm.transcribe_sources(tracks, false, || cancelled.load(Ordering::Acquire)),
+            ) {
+                Err(_) if cancelled.load(Ordering::Acquire) => None,
+                result => Some(result?),
+            }
+        } else {
+            let samples = if channels.len() == 1 {
+                channels.remove(0)
+            } else {
+                read_wav_samples(hm.get_audio_file_path(&entry.file_name))?
+            };
+            tm.transcribe_in_chunks(samples, &control)?
+        };
+        let Some(Transcription { text, language }) = transcription else {
             return Ok(JobEnd::Cancelled);
         };
         if text.is_empty() {

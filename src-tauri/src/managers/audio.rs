@@ -10,6 +10,7 @@ use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
 use crate::notices::NoticeCode;
 use crate::settings::{get_settings, write_settings, AppSettings, CaptureSource, VadBackend};
+use crate::sources::SourceTracks;
 use crate::utils;
 use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig, StartError};
 use log::{debug, error, info, trace, warn};
@@ -459,6 +460,25 @@ impl OpenMicrophone {
 }
 
 /// The notice for a recording that couldn't start.
+/// What a stopped recording hands back.
+pub enum RecordedAudio {
+    /// 16 kHz mono samples, filtered by the recording's VAD policy.
+    Mono(Vec<f32>),
+    /// Jarvis: a Mixed recording, the microphone and the system audio apart
+    /// and whole, transcribed per source.
+    Sources(SourceTracks),
+}
+
+impl RecordedAudio {
+    /// Samples (per channel).
+    pub fn frames(&self) -> usize {
+        match self {
+            RecordedAudio::Mono(samples) => samples.len(),
+            RecordedAudio::Sources(tracks) => tracks.frames(),
+        }
+    }
+}
+
 pub fn recording_notice_code(error: &anyhow::Error) -> NoticeCode {
     match error
         .downcast_ref::<handy_recorder::Error>()
@@ -616,6 +636,30 @@ fn open_microphone_on_channel(
     }
 }
 
+/// Jarvis: a Mixed device (`mixed_device_id`) as its two channels, the
+/// microphone and the system audio, so each can be transcribed on its own.
+fn mixed_config(device: Option<String>, frames_per_chunk: usize) -> RecorderConfig {
+    RecorderConfig {
+        channels: Channels::All,
+        ..microphone_config(device, None, false, frames_per_chunk)
+    }
+}
+
+/// Jarvis: opens the capture device: a Mixed one as two channels, anything
+/// else as a microphone.
+fn open_capture_device(
+    device: Option<String>,
+    mixed: bool,
+    channel: Option<u16>,
+    take_headset: bool,
+    frames_per_chunk: usize,
+) -> Result<OpenMicrophone, handy_recorder::Error> {
+    if mixed {
+        return open_microphone(mixed_config(device, frames_per_chunk));
+    }
+    open_microphone_on_channel(device, channel, take_headset, frames_per_chunk)
+}
+
 /* ──────────────────────────────────────────────────────────────── */
 
 /// One recording session's first-sample notification. Waiting on this never
@@ -769,8 +813,8 @@ impl AudioRecordingManager {
     /// Jarvis: the device the capture source records from. System audio is
     /// an output device opened for loopback through the vendored
     /// handy-recorder's `LOOPBACK_PREFIX`; Mixed is the microphone plus that
-    /// loopback, summed by the recorder (`mixed_device_id`); the microphone
-    /// resolves as upstream does.
+    /// loopback, delivered as two channels by the recorder
+    /// (`mixed_device_id`); the microphone resolves as upstream does.
     fn resolve_capture_device(&self, settings: &AppSettings) -> MicrophoneResolution {
         let output = settings.selected_system_audio_device.as_deref();
         match settings.capture_source {
@@ -1073,10 +1117,11 @@ impl AudioRecordingManager {
         let resolve_started = Instant::now();
         let mut resolution = self.resolve_capture_device(&settings);
         let resolve_elapsed = resolve_started.elapsed();
-        // Jarvis: System (an output's loopback) and Mixed (the microphone
-        // summed with it) come from the recorder as mono; the microphone
-        // channel and headset options don't apply.
+        // Jarvis: System (an output's loopback) comes from the recorder as
+        // mono, Mixed as two channels (microphone, system audio); the
+        // microphone channel and headset options don't apply to either.
         let loopback = settings.capture_source != CaptureSource::Microphone;
+        let mixed = settings.capture_source == CaptureSource::Mixed;
 
         // Ensure VAD is loaded if it wasn't for whatever reason; its frame
         // size is the chunk size.
@@ -1091,8 +1136,9 @@ impl AudioRecordingManager {
         };
         let take_headset = !loopback && self.airpods_mode.load(Ordering::Acquire);
         let open_started = Instant::now();
-        let microphone = match open_microphone_on_channel(
+        let microphone = match open_capture_device(
             resolution.device.clone(),
+            mixed,
             channel,
             take_headset,
             frames_per_chunk,
@@ -1104,8 +1150,9 @@ impl AudioRecordingManager {
                 warn!("Recorder open failed ({first_err}); re-resolving device and retrying once");
                 self.invalidate_device_cache();
                 resolution = self.resolve_capture_device(&settings);
-                open_microphone_on_channel(
+                open_capture_device(
                     resolution.device.clone(),
+                    mixed,
                     channel,
                     take_headset,
                     frames_per_chunk,
@@ -1175,7 +1222,7 @@ impl AudioRecordingManager {
 
     /// Stops the recording on `microphone`, returning its audio and taking
     /// back the detector it borrowed.
-    fn collect_recording(&self, microphone: &OpenMicrophone) -> Vec<f32> {
+    fn collect_recording(&self, microphone: &OpenMicrophone) -> RecordedAudio {
         match microphone.recorder.stop() {
             Ok(stopped) => {
                 match &stopped.end_reason {
@@ -1198,7 +1245,10 @@ impl AudioRecordingManager {
                 self.return_vad(captured.vad);
                 self.last_input_silent
                     .store(captured.input_silent, Ordering::Release);
-                captured.samples
+                match captured.sources {
+                    Some(tracks) => RecordedAudio::Sources(tracks),
+                    None => RecordedAudio::Mono(captured.samples),
+                }
             }
             Err(e) => {
                 // The recording and its detector are lost with the sink.
@@ -1208,7 +1258,7 @@ impl AudioRecordingManager {
                     microphone.failed.store(true, Ordering::Release);
                 }
                 *self.vad.lock().unwrap() = VadSlot::Unloaded;
-                Vec::new()
+                RecordedAudio::Mono(Vec::new())
             }
         }
     }
@@ -1550,7 +1600,11 @@ impl AudioRecordingManager {
         self.cancel_generation.load(Ordering::Acquire) != generation
     }
 
-    pub fn stop_recording(&self, binding_id: &str, cancel_generation: u64) -> Option<Vec<f32>> {
+    pub fn stop_recording(
+        &self,
+        binding_id: &str,
+        cancel_generation: u64,
+    ) -> Option<RecordedAudio> {
         self.invalidate_recording_readiness();
         let mut state = self.state.lock().unwrap();
 
@@ -1583,12 +1637,12 @@ impl AudioRecordingManager {
                     }
                 }
 
-                let samples = match self.recorder.lock().unwrap().as_ref() {
+                let recorded = match self.recorder.lock().unwrap().as_ref() {
                     Some(microphone) => self.collect_recording(microphone),
                     None => {
                         error!("Recorder not available");
                         self.last_input_silent.store(false, Ordering::Release);
-                        Vec::new()
+                        RecordedAudio::Mono(Vec::new())
                     }
                 };
 
@@ -1605,15 +1659,22 @@ impl AudioRecordingManager {
                     return None;
                 }
 
+                // Jarvis: a Mixed recording's turns are padded where they are
+                // cut out (`crate::sources::clip`).
+                let samples = match recorded {
+                    RecordedAudio::Mono(samples) => samples,
+                    sources @ RecordedAudio::Sources(_) => return Some(sources),
+                };
+
                 // Pad if very short
                 let s_len = samples.len();
                 // debug!("Got {} samples", s_len);
                 if s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
                     let mut padded = samples;
                     padded.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
-                    Some(padded)
+                    Some(RecordedAudio::Mono(padded))
                 } else {
-                    Some(samples)
+                    Some(RecordedAudio::Mono(samples))
                 }
             }
             _ => None,
@@ -1738,5 +1799,15 @@ mod tests {
     fn microphone_config_takes_the_headset_only_in_airpods_mode() {
         assert!(!microphone_config(None, None, false, 480).take_headset);
         assert!(microphone_config(None, None, true, 480).take_headset);
+    }
+
+    #[test]
+    fn mixed_capture_keeps_both_channels() {
+        let config = mixed_config(Some("mixed:mic\u{1f}out".into()), 512);
+        assert_eq!(config.channels, Channels::All);
+        assert_eq!(config.device.as_deref(), Some("mixed:mic\u{1f}out"));
+        assert_eq!(config.sample_rate, Some(16_000));
+        assert_eq!(config.frames_per_chunk, Some(512));
+        assert!(!config.take_headset);
     }
 }

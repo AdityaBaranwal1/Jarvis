@@ -93,6 +93,17 @@ async changeTranslateToEnglishSetting(enabled: boolean) : Promise<Result<null, s
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Jarvis: label a Mixed recording's speakers ("Me:"/"Them:" lines).
+ */
+async changeMixedSpeakerLabelsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_mixed_speaker_labels_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeSelectedLanguageSetting(language: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_selected_language_setting", { language }) };
@@ -1199,7 +1210,13 @@ whats_new_last_seen_version?: string; selected_model?: string; onboarding_comple
  * Which input channel to use on the selected microphone device.
  * None means "average all channels" (original behavior).
  */
-selected_channel?: number | null; clamshell_microphone?: string | null; selected_output_device?: string | null; capture_source?: CaptureSource; selected_system_audio_device?: string | null; translate_to_english?: boolean; selected_language?: string; 
+selected_channel?: number | null; clamshell_microphone?: string | null; selected_output_device?: string | null; capture_source?: CaptureSource; selected_system_audio_device?: string | null; 
+/**
+ * Jarvis: a Mixed recording starts each change of speaker on a new line,
+ * "Me: " (the microphone) or "Them: " (the system audio); off, the
+ * voices are joined as plain text in time order.
+ */
+mixed_speaker_labels?: boolean; translate_to_english?: boolean; selected_language?: string; 
 /**
  * Every language the person dictates in (codes, e.g. ["en", "zh"]),
  * picked during onboarding. Empty until then.
@@ -1279,7 +1296,8 @@ export type BindingResponse = { success: boolean; binding: ShortcutBinding | nul
 /**
  * Jarvis: what a recording captures. `System` records what an output device
  * plays (WASAPI loopback, or its monitor source on PulseAudio/PipeWire);
- * `Mixed` records the microphone and that output together.
+ * `Mixed` records the microphone and that output together, each transcribed
+ * on its own and put back in time order (see `crate::sources`).
  */
 export type CaptureSource = "microphone" | "system" | "mixed"
 /**

@@ -12,7 +12,7 @@ use crate::language_detection::speech::speech_head;
 use crate::language_detection::{
     IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
 };
-use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
+use crate::managers::audio::{create_detector, create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
@@ -20,6 +20,7 @@ use crate::remote_stt;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
+use crate::sources::{self, Source, SourceTracks};
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
 use live::LiveSession;
@@ -1069,6 +1070,168 @@ impl TranscriptionManager {
                 self.complete(Instant::now(), samples, live, Some(mark))
             }
         }
+    }
+
+    /// Jarvis: a Mixed recording, each source transcribed on its own (see
+    /// `crate::sources`): each channel is cut into speech, microphone speech
+    /// that only echoes the speakers is dropped, and every turn is
+    /// transcribed separately, then the texts are put in time order
+    /// (labelled per the `mixed_speaker_labels` setting).
+    ///
+    /// With `allow_remote` and remote transcription configured, each turn
+    /// goes to the server; after a failure the rest (that turn included) is
+    /// transcribed locally. `is_cancelled` is polled between turns and while
+    /// the server works; a cancel ends with an error.
+    pub async fn transcribe_sources(
+        &self,
+        tracks: SourceTracks,
+        allow_remote: bool,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Transcription> {
+        let settings = get_settings(&self.app_handle);
+        let started = Instant::now();
+        // Every local run of this transcription stops on a cancel from here.
+        let mark = self.engine.cancel_mark();
+        let speech = |source: Source| -> Vec<std::ops::Range<usize>> {
+            let track = tracks.track(source);
+            create_detector(settings.vad_backend, &self.app_handle)
+                .and_then(|mut scorer| chunking::find_speech(&mut *scorer, track))
+                .unwrap_or_else(|e| {
+                    // Without VAD, the whole channel is one turn if it isn't silent.
+                    warn!("Mixed capture: VAD failed on the {source:?} channel: {e:#}");
+                    if track.iter().any(|&s| s != 0.0) {
+                        vec![0..track.len()]
+                    } else {
+                        Vec::new()
+                    }
+                })
+        };
+        let mut mine = speech(Source::Me);
+        let theirs = speech(Source::Them);
+        let heard = mine.len();
+        mine.retain(|segment| {
+            !theirs.iter().any(|their| sources::overlaps(segment, their))
+                || !sources::is_echo(&tracks.mic, &tracks.system, segment)
+        });
+        if mine.len() < heard {
+            info!(
+                "Mixed capture: dropped {} microphone segment(s) that only echo the speakers",
+                heard - mine.len()
+            );
+        }
+        let turns = sources::plan_turns(&mine, &theirs);
+        debug!(
+            "Mixed capture: {} turn(s) from {} microphone and {} system segment(s)",
+            turns.len(),
+            mine.len(),
+            theirs.len()
+        );
+        if turns.is_empty() {
+            return Ok(Transcription {
+                text: String::new(),
+                language: None,
+            });
+        }
+
+        let mut remote = allow_remote && remote_stt::is_configured(&settings);
+        if !remote && !settings.selected_model.is_empty() && !self.is_model_loaded() {
+            // A recording started in remote mode loaded no model.
+            self.initiate_model_load(true);
+        }
+        let cancelled = || anyhow::anyhow!("Transcription cancelled");
+        // (turn, text, language) for every turn transcribed.
+        let mut texts: Vec<(sources::Turn, String, LanguageDecision)> = Vec::new();
+        for turn in turns {
+            if is_cancelled() {
+                return Err(cancelled());
+            }
+            let clip = sources::clip(tracks.track(turn.source), &turn.range);
+            let mut done = None;
+            if remote {
+                match crate::actions::complete_unless_cancelled(
+                    remote_stt::transcribe(&settings, &clip),
+                    &is_cancelled,
+                )
+                .await
+                {
+                    None => return Err(cancelled()),
+                    Some(Ok(raw)) => done = Some(finish_remote_text(raw, &settings)),
+                    Some(Err(e)) => {
+                        if is_cancelled() {
+                            return Err(cancelled());
+                        }
+                        warn!("Remote transcription failed ({e}); transcribing the rest of this Mixed recording locally");
+                        remote = false;
+                        if !settings.selected_model.is_empty() {
+                            self.initiate_model_load(true);
+                        }
+                    }
+                }
+            }
+            let (text, language) = match done {
+                Some(done) => done,
+                None => self.decode_turn(clip, mark)?,
+            };
+            texts.push((turn, text, language));
+        }
+
+        // The backstop for echo the envelopes missed: microphone text that
+        // repeats what the speakers said at the same time.
+        let echoes: Vec<bool> = texts
+            .iter()
+            .map(|(turn, text, _)| {
+                turn.source == Source::Me && {
+                    let theirs: Vec<&str> = texts
+                        .iter()
+                        .filter(|(other, _, _)| {
+                            other.source == Source::Them
+                                && sources::overlaps(&turn.range, &other.range)
+                        })
+                        .map(|(_, text, _)| text.as_str())
+                        .collect();
+                    !theirs.is_empty() && sources::echoes_text(text, &theirs.join(" "))
+                }
+            })
+            .collect();
+        let mut kept = Vec::new();
+        let mut language: Option<(usize, LanguageDecision)> = None;
+        for ((turn, text, decision), echo) in texts.into_iter().zip(echoes) {
+            if echo {
+                info!("Mixed capture: dropped a microphone turn that repeats the speakers");
+                continue;
+            }
+            // The language of the longest turn with any text.
+            let length = turn.range.len();
+            if !text.trim().is_empty() && language.as_ref().is_none_or(|(l, _)| length > *l) {
+                language = Some((length, decision));
+            }
+            kept.push((turn.source, text));
+        }
+        let text = sources::format_transcript(&kept, settings.mixed_speaker_labels);
+        info!(
+            "Mixed capture: {} turn(s) transcribed per source in {}ms",
+            kept.len(),
+            started.elapsed().as_millis()
+        );
+        if !text.is_empty() {
+            info!("Transcription result: {}", crate::utils::redact_text(&text));
+        }
+        self.maybe_unload_immediately("transcription");
+        Ok(Transcription {
+            text,
+            language: language.map(|(_, decision)| decision),
+        })
+    }
+
+    /// Jarvis: one turn of a Mixed recording, decoded in batch under `mark`
+    /// and post-processed like a whole recording.
+    fn decode_turn(&self, clip: Vec<f32>, mark: CancelMark) -> Result<(String, LanguageDecision)> {
+        let outcome = self.decode_batch(clip, Some(mark))?;
+        let settings = get_settings(&self.app_handle);
+        let language = outcome
+            .setup
+            .spoken_language(outcome.model_detected_language.as_deref());
+        Ok((finish_text(outcome, &settings), language))
     }
 
     /// The final text of one transcription, from its live result or else a

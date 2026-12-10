@@ -176,3 +176,35 @@ fn finish_returns_the_detector_for_the_next_recording() {
     assert_eq!(captured.vad.frame_samples(), FRAME);
     assert_eq!(captured.vad.hangover_for(VadPolicy::Streaming), 20);
 }
+
+/// Jarvis: two-channel chunks are a Mixed recording. Both channels are kept
+/// whole (whatever the VAD would drop, padding excluded), and nothing feeds
+/// the live decode.
+#[test]
+fn mixed_chunks_keep_both_channels_whole() {
+    let mut h = harness(VadPolicy::Offline);
+    // [microphone, system] frames; the scripted VAD would drop the frames
+    // whose first sample is zero. The final chunk has one frame of padding.
+    let samples = [0.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.75, -0.5];
+    h.sink.process_chunk(AudioChunk {
+        samples: &samples,
+        sample_rate: 16_000,
+        channels: 2,
+        valid_frames: 3,
+    });
+    assert!(h.ready.try_recv().is_ok());
+    assert!(h.fed.lock().unwrap().is_empty(), "no live decode");
+    let captured = h.sink.finish();
+    assert!(captured.samples.is_empty());
+    assert!(!captured.input_silent);
+    let sources = captured.sources.expect("a Mixed recording");
+    assert_eq!(sources.mic, vec![0.0, 0.25, 0.0]);
+    assert_eq!(sources.system, vec![0.5, 0.0, 0.0]);
+}
+
+#[test]
+fn mono_recordings_have_no_sources() {
+    let mut h = harness(VadPolicy::Disabled);
+    h.sink.process_chunk(chunk(&[1.0; FRAME], FRAME));
+    assert!(h.sink.finish().sources.is_none());
+}
