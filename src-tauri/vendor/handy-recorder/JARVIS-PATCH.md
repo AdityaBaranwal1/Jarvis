@@ -63,7 +63,10 @@ What changed (every hunk is marked `Jarvis patch`):
   logging in any audio-thread callback. Unit tests at the bottom of the file.
 - `src/backend/cpal/pulse.rs`: `LOOKUP_INTERVAL` 100 ms (was 1 s). The server moves a removed
   source's stream at once, often onto the microphone; until the watch notices, that copy of
-  the microphone is recorded as a Mixed recording's system audio.
+  the microphone is recorded as a Mixed recording's system audio. Dropping a `SourceWatch`
+  stops its thread and waits up to `STOP_WAIT` (250 ms) for a lookup in flight to come back
+  before shutting the socket down (a hung server), instead of shutting it down at once: that
+  cut the connection under the lookup and logged a `Reactor error` (3 recordings in 56).
 
 Known limits / next steps:
 
@@ -81,10 +84,11 @@ Known limits / next steps:
   microphone drives it).
 - cpal 0.19 drops implicit loopback from `build_input_stream`; move `open_loopback` to its
   explicit loopback API when handy-cpal updates.
-- Other PulseAudio connections used only for lookups (device lists, an open that fails because
-  the output was unplugged, the backend's start) were left behind the same way. The vendored
-  `pulseaudio` crate (`src-tauri/vendor/pulseaudio`, see its JARVIS-PATCH.md) now closes a
-  connection once its last handle drops, which covers them all.
+- Other connections used only for lookups (device lists, an open that fails because the output
+  was unplugged, the backend's start) could by the code be left behind the same way, though on
+  the QA machine (PipeWire 1.0.5) they were not. The vendored `pulseaudio` crate
+  (`src-tauri/vendor/pulseaudio`, see its JARVIS-PATCH.md) closes a connection once its last
+  handle drops, and logs that at debug level rather than as an error.
 - A removed source's stream is still moved before the watch notices: about 100 ms plus a
   lookup round trip plus up to the watchdog's 50 ms tick of the wrong source, longer on a busy
   server. `PA_STREAM_DONT_MOVE` would stop the move itself, but needs handy-cpal patched.

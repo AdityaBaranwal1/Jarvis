@@ -39,11 +39,19 @@ pub(super) struct SourceWatch {
     /// A lookup found the source gone.
     removed: Arc<AtomicBool>,
     name: String,
-    /// Shut down on drop to end the reactor thread, which otherwise leaks.
+    /// Shut down on drop if the watch thread doesn't end in time (a hung
+    /// server), to end it and its reactor thread, which otherwise leak.
     socket: UnixStream,
     /// Dropped to stop the watch thread.
-    _stop: mpsc::Sender<()>,
+    stop: Option<mpsc::Sender<()>>,
+    /// Disconnected once the watch thread has ended.
+    ended: mpsc::Receiver<()>,
 }
+
+/// Jarvis patch: how long dropping a watch waits for a lookup in flight to
+/// come back, so its connection closes cleanly. Cutting the socket under it
+/// logs a "Reactor error" from the pulseaudio crate.
+const STOP_WAIT: Duration = Duration::from_millis(250);
 
 impl SourceWatch {
     /// `None`, logged, if it can't; the recorder works without the check.
@@ -61,11 +69,16 @@ impl SourceWatch {
         };
         let removed = Arc::new(AtomicBool::new(false));
         let (stop, stopped) = mpsc::channel();
+        let (end, ended) = mpsc::channel::<()>();
         let spawned = thread::Builder::new()
             .name("handy-recorder-pulse-watch".into())
             .spawn({
                 let removed = Arc::clone(&removed);
-                move || watch(socket.0, name, &removed, &stopped)
+                move || {
+                    // Dropped last, after the watch's client.
+                    let _end = end;
+                    watch(socket.0, name, &removed, &stopped);
+                }
             });
         if let Err(e) = spawned {
             log::warn!("cannot watch PulseAudio source {source}: {e}");
@@ -75,7 +88,8 @@ impl SourceWatch {
             removed,
             name: source.to_owned(),
             socket: socket.1,
-            _stop: stop,
+            stop: Some(stop),
+            ended,
         })
     }
 
@@ -95,9 +109,14 @@ impl SourceWatch {
 }
 
 impl Drop for SourceWatch {
-    /// Ends the watch thread wherever it is. Not joined, so it never blocks.
+    /// Ends the watch thread: at once between lookups, after the reply to
+    /// one in flight, or, if that takes longer than [`STOP_WAIT`] (a hung
+    /// server), by shutting its socket down. Never blocks for longer.
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.stop.take();
+        if self.ended.recv_timeout(STOP_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
