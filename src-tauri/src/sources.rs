@@ -58,7 +58,7 @@ const AEC_REFERENCE_PEAK: f32 = 0.5;
 /// Before the recording is run through it, the canceller adapts on the
 /// frames where the speakers play and the echo after them (this many
 /// frames: 700 ms, for the reference's lead, an echo up to
-/// [`ECHO_MAX_TRAIL`] late, and its decay): all of them once (the echo may
+/// [`PATH_MAX_TRAIL`] late, and its decay): all of them once (the echo may
 /// only be clear after a stretch of both talking), then, in a short take,
 /// again from the start until it has heard this many frames of them playing
 /// (10 s: AEC3 leaves its start-up state, and its headset detector decides,
@@ -84,11 +84,13 @@ const AEC_PAUSE: usize = 50;
 /// it as far as real echo does (50 dB). Hence [`PATH_FOUND`] as well.
 const AEC_FOUND_ERL: f64 = 0.1;
 
-/// The echo check (see [`echo_path`]): frames of 1.024 s, half overlapping
-/// (a lag of up to half that is told apart); blocks of this many frames
-/// where the speakers play (about 6.5 s: the device clocks drifting apart,
-/// or the recorder realigning the channels, moves an echo by under a
-/// millisecond within one); the band compared (Hz: under it hum and rumble,
+/// The echo check (see [`echo_paths`]): frames of 1.024 s, half overlapping
+/// (a lag of up to half that is told apart; frames twice as long found
+/// less in short takes); blocks of the frames where the speakers play that
+/// start within this many hops of the block's first (about 6 s: the device
+/// clocks drifting apart, or the recorder realigning the channels, moves an
+/// echo by under a millisecond within one, also where the speakers only
+/// play now and then); the band compared (Hz: under it hum and rumble,
 /// above it hardly any speech); frequencies where either channel is this
 /// far under its average (power, 30 dB) left out, holding nothing but
 /// noise.
@@ -97,16 +99,36 @@ const PATH_HOP: usize = PATH_FRAME / 2;
 const PATH_BLOCK: usize = 12;
 const PATH_BAND: Range<usize> = 100..7000;
 const PATH_QUIET: f32 = 1e-3;
+/// A take shorter than this (250 ms) isn't checked, and so left alone:
+/// unrelated sounds of 100 ms or less peaked as high as 18.
+const PATH_MIN: usize = RATE / 4;
+/// The delays an echo is looked for at, those the canceller takes one out
+/// at: up to 145 ms ahead of the system channel (heard [`AEC_RENDER_LEAD`]
+/// ahead, the echo must come after it: 145 ms early AEC3 took out 49 dB,
+/// 150 ms early 4 dB) and up to 400 ms behind it (50 dB; 450 ms, under 1).
+const PATH_MAX_LEAD: usize = AEC_RENDER_LEAD - 5 * RATE / 1000;
+const PATH_MAX_TRAIL: usize = 400 * RATE / 1000;
 /// The microphone holds a copy of the speakers if, in a block, the
 /// correlation peaks at least this far above its spread (RMS) at the other
-/// lags. Real echo in recorded speech, 12 s or more of it: 20 and up (to
+/// lags. Real echo in recorded speech, 12 s or more of it: 19 and up (to
 /// over 1000), down to 52 dB under the speakers, 20 dB under a voice
 /// talking all through, over clock drift, realignment and a room's
-/// reverberation; in a 3 s take, from 14. Unrelated, in up to 300 s:
-/// independent voices at most 7; synthetic chords against chords or a quiet
-/// voice at most 13 (a slight peak at a chance lag). Echo 30 dB under a
-/// voice talking all through can fall short, as it would in a transcript.
+/// reverberation, from 140 ms early to 400 ms late; short bursts every
+/// 15 s, realigned after each, from 22 at 52 dB under the speakers (13 at
+/// 60); in a 3 s take, 19 and up in nine cases of ten (8.5 at 46 dB under
+/// and 400 ms late). Unrelated, in up to 300 s: independent recorded voices
+/// at most 9, music against a quiet voice at most 12, takes of 250 ms to
+/// 1 s at most 11. Echo 30 dB under a voice talking all through can fall
+/// short, as it would in a transcript.
 const PATH_FOUND: f32 = 16.0;
+/// Once a block passes [`PATH_FOUND`], the canceller's output replaces the
+/// microphone in each block that passes this (real echo under 8 only where
+/// it is 30 dB or more under a voice talking all through; unrelated sounds
+/// mostly 4 to 7), from [`PATH_MAX_LEAD`] before it to [`AEC_ADAPT_TAIL`]
+/// after it, faded in and out over this (100 ms). Elsewhere, as where the
+/// user switched to headphones, the microphone is left as it is.
+const PATH_NEAR: f32 = 8.0;
+const CANCEL_FADE: usize = RATE / 10;
 
 /// Envelope resolution for the echo checks: 20 ms.
 const ENV_FRAME: usize = RATE / 50;
@@ -248,7 +270,7 @@ fn padded(track: &[f32], range: &Range<usize>) -> Range<usize> {
 /// What [`cancel_echo`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EchoCancelling {
-    /// The echo was cancelled out of the microphone.
+    /// The echo was cancelled out of the microphone (where it was heard).
     Done,
     /// Nothing audible was played: the microphone is left as it is.
     NothingPlayed,
@@ -265,7 +287,8 @@ pub enum EchoCancelling {
 /// partly processed).
 ///
 /// The microphone is left alone unless it holds a copy of the speakers
-/// ([`echo_path`]): on headphones AEC3 can still take for echo, and dampen,
+/// ([`echo_paths`]), and then changed only around where it does
+/// ([`PATH_NEAR`]): on headphones AEC3 can still take for echo, and dampen,
 /// a quiet voice under loud playback, or what follows a sound. The whole
 /// recording is at hand, so the canceller then first adapts on where the
 /// speakers play ([`AEC_ADAPT_PLAYING`]): started cold, AEC3 takes every
@@ -300,10 +323,11 @@ pub fn cancel_echo(
         // capped the gain): it would do nothing.
         return Some(EchoCancelling::NothingPlayed);
     }
-    let path = echo_path(mic, system, &playing, is_cancelled);
-    if is_cancelled() {
-        return None;
-    }
+    let compared = echo_paths(mic, system, &playing, is_cancelled)?;
+    let path = compared
+        .iter()
+        .map(|block| block.path)
+        .max_by(|a, b| a.ratio.total_cmp(&b.ratio));
     let path = match path {
         Some(path) if path.ratio > PATH_FOUND => path,
         path => {
@@ -311,6 +335,17 @@ pub fn cancel_echo(
             return Some(EchoCancelling::NoEcho);
         }
     };
+    let cancel_in = cancel_spans(&compared);
+    let blocks = compared
+        .iter()
+        .filter(|block| block.path.ratio > PATH_NEAR)
+        .count();
+    let compared_blocks = compared.len();
+    let cancelled_for: usize = cancel_in
+        .iter()
+        .map(|span| span.end.min(mic.len()).saturating_sub(span.start))
+        .sum();
+    drop(compared);
     let adapt_on = with_tail(&playing, AEC_ADAPT_TAIL);
     let stream = sonora::StreamConfig::new(RATE as u32, 1);
     let mut canceller = sonora::AudioProcessing::builder()
@@ -356,7 +391,10 @@ pub fn cancel_echo(
             .zip(loss)
             .map(|(unknown, loss)| loss - unknown);
         debug!(
-            "echo check: {path:?}; echo return loss moved {moved:.2?} dB (now {loss:.1?}), ERLE {:.1?} dB, delay {:?} ms, after {} adapting frames ({heard} playing)",
+            "echo check: {path:?}, a copy in {blocks} of {} blocks ({:.1} s of {:.1} s); echo return loss moved {moved:.2?} dB (now {loss:.1?}), ERLE {:.1?} dB, delay {:?} ms, after {} adapting frames ({heard} playing)",
+            compared_blocks,
+            cancelled_for as f32 / RATE as f32,
+            mic.len() as f32 / RATE as f32,
             stats.echo_return_loss_enhancement,
             stats.delay_ms,
             adapt.len()
@@ -373,8 +411,9 @@ pub fn cancel_echo(
         }
         // The recording, from the system channel's start (the microphone is
         // silent before its own), and on until the canceller has given
-        // back its last sample. Its output trails its input, so it is
-        // written over microphone audio that has already been read.
+        // back its last sample. Its output trails its input, so it goes
+        // into microphone audio that has already been read, and not yet
+        // written: where the copy was heard, faded in from what was there.
         for j in 0..steps + AEC_LATENCY.div_ceil(AEC_FRAME) {
             if j % 100 == 0 && is_cancelled() {
                 return Ok(None);
@@ -384,8 +423,11 @@ pub fn cancel_echo(
             let at = (j as isize - lead as isize) * AEC_FRAME as isize - AEC_LATENCY as isize;
             let (from, to) = (at.max(0), (at + AEC_FRAME as isize).min(mic.len() as isize));
             if from < to {
-                mic[from as usize..to as usize]
-                    .copy_from_slice(&out[(from - at) as usize..(to - at) as usize]);
+                let cleaned = &out[(from - at) as usize..(to - at) as usize];
+                for (i, &cleaned) in (from as usize..to as usize).zip(cleaned) {
+                    let weight = cancel_weight(&cancel_in, i);
+                    mic[i] = cleaned * weight + mic[i] * (1.0 - weight);
+                }
             }
         }
         Ok(Some(EchoCancelling::Done))
@@ -422,7 +464,7 @@ fn reference_gain(system: &[f32], levels: &[f32]) -> Option<f32> {
     )
 }
 
-/// Where the microphone holds a copy of the speakers: see [`echo_path`].
+/// Where the microphone holds a copy of the speakers: see [`echo_paths`].
 #[derive(Clone, Copy, PartialEq)]
 struct EchoPath {
     /// The correlation peak, against its spread at the other lags.
@@ -439,27 +481,36 @@ impl std::fmt::Debug for EchoPath {
     }
 }
 
+/// A stretch of the recording [`echo_paths`] compared, and what it found
+/// there.
+#[derive(Clone, Debug)]
+struct Compared {
+    /// From its first frame's start to its last one's end, in samples.
+    span: Range<usize>,
+    path: EchoPath,
+}
+
 /// Whether, and where, the microphone holds a copy of the speakers: the
 /// cross-correlation of the two channels, every frequency weighted alike
 /// (GCC-PHAT: a voice's loud low harmonics don't outweigh the rest), over
 /// the frames where the speakers play ([`PATH_FRAME`]), summed by block.
 /// An echo is the same sharp peak, at its delay (the room's direct path),
 /// in every frame, so it adds up; two unrelated sounds, even two voices,
-/// add up to none. The best block's peak over the lags an echo can have
-/// (from [`ECHO_MAX_LEAD`] early to [`ECHO_MAX_TRAIL`] late), against the
-/// spread at the other lags; the first past [`PATH_FOUND`] ends the search.
-/// `None` if the speakers never play, or on a cancel.
-fn echo_path(
+/// add up to none. For each block, the peak over the lags an echo can have
+/// (from [`PATH_MAX_LEAD`] early to [`PATH_MAX_TRAIL`] late), against the
+/// spread at the other lags. None if the speakers never play or the take
+/// is too short ([`PATH_MIN`]); `None` on a cancel.
+fn echo_paths(
     mic: &[f32],
     system: &[f32],
     playing: &[bool],
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<EchoPath> {
+) -> Option<Vec<Compared>> {
     let len = mic.len().min(system.len());
-    let width = PATH_FRAME.min(len);
-    if width == 0 {
-        return None;
+    if len < PATH_MIN {
+        return Some(Vec::new());
     }
+    let width = PATH_FRAME.min(len);
     // A frame every hop, the last one up to the end.
     let starts: Vec<usize> = (0..)
         .map(|k| k * PATH_HOP)
@@ -475,9 +526,17 @@ fn echo_path(
         })
         .collect();
     if starts.is_empty() {
-        return None;
+        return Some(Vec::new());
     }
-    let blocks = ((starts.len() + PATH_BLOCK / 2) / PATH_BLOCK).max(1);
+    // Blocks: the frames from one up to PATH_BLOCK hops later.
+    let mut blocks = Vec::new();
+    let mut rest = &starts[..];
+    while let Some(&first) = rest.first() {
+        let (block, after) =
+            rest.split_at(rest.partition_point(|&start| start < first + PATH_BLOCK * PATH_HOP));
+        blocks.push(block);
+        rest = after;
+    }
     let mut planner = FftPlanner::<f32>::new();
     let forward = planner.plan_fft_forward(PATH_FRAME);
     let inverse = planner.plan_fft_inverse(PATH_FRAME);
@@ -496,16 +555,16 @@ fn echo_path(
     // (real, imaginary) parts (each twice over), and powers.
     let mut spectra = vec![[0.0f32; 6]; band.len()];
     let mut sum = vec![Complex32::default(); PATH_FRAME];
-    let lags = -((ECHO_MAX_LEAD * ENV_FRAME) as isize)..=(ECHO_MAX_TRAIL * ENV_FRAME) as isize;
-    let mut best: Option<EchoPath> = None;
+    let lags = -(PATH_MAX_LEAD as isize)..=PATH_MAX_TRAIL as isize;
+    let mut compared = Vec::with_capacity(blocks.len());
     // (Plain arithmetic in the loops: unoptimised, as in a dev build, the
     // complex type's operators are many times slower.)
-    for block in 0..blocks {
+    for block in blocks {
         if is_cancelled() {
             return None;
         }
         sum.fill(Complex32::default());
-        for &start in &starts[block * starts.len() / blocks..(block + 1) * starts.len() / blocks] {
+        for &start in block {
             // Both channels in one transform: the microphone as its real
             // part, the system channel as its imaginary part.
             let (mic, system) = (&mic[start..start + width], &system[start..start + width]);
@@ -547,22 +606,52 @@ fn echo_path(
         else {
             continue;
         };
-        let rest: Vec<f32> = lags.clone().filter(|&lag| lag != peak).map(at).collect();
-        let spread = rms(&rest);
+        let others = lags.clone().filter(|&lag| lag != peak);
+        let spread = (others.clone().map(|lag| at(lag).powi(2)).sum::<f32>()
+            / others.count().max(1) as f32)
+            .sqrt();
         if spread > 0.0 {
-            let found = EchoPath {
-                ratio: at(peak).abs() / spread,
-                lag: peak,
-            };
-            if best.is_none_or(|best| found.ratio > best.ratio) {
-                best = Some(found);
-            }
-            if found.ratio > PATH_FOUND {
-                break;
-            }
+            compared.push(Compared {
+                span: block[0]..block[block.len() - 1] + width,
+                path: EchoPath {
+                    ratio: at(peak).abs() / spread,
+                    lag: peak,
+                },
+            });
         }
     }
-    best
+    Some(compared)
+}
+
+/// Where the canceller's output replaces the microphone: around each block
+/// where the speakers' copy was heard ([`PATH_NEAR`]), in order, apart.
+fn cancel_spans(compared: &[Compared]) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for block in compared.iter().filter(|block| block.path.ratio > PATH_NEAR) {
+        let span = block.span.start.saturating_sub(PATH_MAX_LEAD)
+            ..block.span.end + AEC_ADAPT_TAIL * AEC_FRAME;
+        match spans.last_mut() {
+            Some(last) if span.start <= last.end + 2 * CANCEL_FADE => {
+                last.end = last.end.max(span.end)
+            }
+            _ => spans.push(span),
+        }
+    }
+    spans
+}
+
+/// How much of the canceller's output goes into the microphone at sample
+/// `at`: all of it within `spans`, none [`CANCEL_FADE`] or more away.
+fn cancel_weight(spans: &[Range<usize>], at: usize) -> f32 {
+    let next = spans.partition_point(|span| span.end <= at);
+    let near = |distance: usize| 1.0 - (distance as f32 / CANCEL_FADE as f32).min(1.0);
+    let ahead = spans
+        .get(next)
+        .map_or(0.0, |span| near(span.start.saturating_sub(at)));
+    let behind = next
+        .checked_sub(1)
+        .map_or(0.0, |before| near(at + 1 - spans[before].end));
+    ahead.max(behind)
 }
 
 /// One frame through the canceller: `far`, the system channel (the
@@ -1481,23 +1570,75 @@ mod tests {
     }
 
     #[test]
+    fn echo_under_a_voice_talking_all_through_is_cancelled_there_too() {
+        // The speakers alone for 12 s, then the user talking over them to
+        // the end, their echo 24 dB under the voice: there the copy shows
+        // less clearly (a block's peak between PATH_NEAR and 30), but it is
+        // there, and taken out.
+        let system = bursts(36.0, 7);
+        let voice = only(&louder(&bursts(36.0, 3), 0.5), span(12.0, 36.0));
+        let echo = echo_of(&system, 0.06, 0.02);
+        let paths = [delayed(&system, 0.06, 0.02), delayed(&system, 0.085, 0.008)];
+        let mic = microphone(&[&echo, &voice]);
+        let talking: Vec<f32> = compare(&mic, &system)
+            .iter()
+            .filter(|block| block.span.start >= s(12.0))
+            .map(|block| block.path.ratio)
+            .collect();
+        println!("peaks while talking: {talking:.1?}");
+        assert!(talking.iter().all(|&r| r > PATH_NEAR), "{talking:?}");
+        assert!(talking.iter().any(|&r| r < 30.0), "{talking:?}");
+        let cleaned = cancelled(&mic, &system);
+        let left: Vec<f32> = (0..11)
+            .map(|k| {
+                let range = span(13.0 + 2.0 * k as f64, 15.0 + 2.0 * k as f64);
+                let paths = paths.each_ref().map(|p| &p[range.clone()]);
+                echo_left_db(
+                    &cleaned[range.clone()],
+                    &voice[range.clone()],
+                    &paths,
+                    &echo[range],
+                )
+            })
+            .collect();
+        let lost = drops(&voice, &cleaned, 12.0, 36.0, 2.0);
+        println!("echo left {left:.1?} dB, voice down {lost:.1?}");
+        assert!(left.iter().all(|&e| e < -10.0), "{left:?}");
+    }
+
+    #[test]
     fn switching_between_headphones_and_speakers_mid_take() {
         // Headphones then speakers from 15 s, or speakers then headphones
         // (plugged in) from 15 s; the user talking on headphones about as
         // loud as the speakers' echo was. The echo goes, and the voice
         // stays, though the canceller, having learned the speakers' echo,
-        // still treats it a little as if they could be heard. (A voice far
-        // quieter than that echo loses more: 6 dB at 15 dB under it.)
+        // still treats it a little as if they could be heard near the
+        // switch. Further from it than a block (about 6 s) and the echo's
+        // tail, the microphone is left exactly as it was.
         let system = bursts(30.0, 7);
         let echo = echo_of(&system, 0.06, 0.1);
         let user = louder(&talk(30.0, 3), 0.1);
-        for (talking, speakers, label) in [
-            (span(0.0, 13.0), span(15.0, 30.0), "headphones first"),
-            (span(17.0, 30.0), span(0.0, 15.0), "speakers first"),
+        for (talking, speakers, untouched, label) in [
+            (
+                span(0.0, 13.0),
+                span(15.0, 30.0),
+                span(0.0, 7.5),
+                "headphones first",
+            ),
+            (
+                span(17.0, 30.0),
+                span(0.0, 15.0),
+                span(23.0, 30.0),
+                "speakers first",
+            ),
         ] {
             let voice = only(&user, talking.clone());
             let mic = microphone(&[&only(&echo, speakers.clone()), &voice]);
             let cleaned = cancelled(&mic, &system);
+            assert!(
+                cleaned[untouched.clone()] == mic[untouched],
+                "{label}: the headphone stretch was changed"
+            );
             let seconds =
                 |range: &Range<usize>| (range.start / RATE) as f64..(range.end / RATE) as f64;
             let (talk, play) = (seconds(&talking), seconds(&speakers));
@@ -1959,11 +2100,37 @@ mod tests {
         assert!(!overlaps(&(0..10), &(10..20)));
     }
 
-    /// [`echo_path`] over all of `mic` and `system`, the speakers playing
-    /// throughout.
+    /// [`echo_paths`] over all of `mic` and `system`, the speakers playing
+    /// where [`cancel_echo`] finds them playing.
+    fn compare(mic: &[f32], system: &[f32]) -> Vec<Compared> {
+        let levels: Vec<f32> = (0..system.len().div_ceil(AEC_FRAME))
+            .map(|j| rms(&aec_frame(system, j * AEC_FRAME)))
+            .collect();
+        let gain = reference_gain(system, &levels).unwrap_or(1.0);
+        let playing: Vec<bool> = levels
+            .iter()
+            .map(|&level| level * gain > AEC_PLAYING_LEVEL)
+            .collect();
+        echo_paths(mic, system, &playing, &|| false).expect("not cancelled")
+    }
+
+    /// The best block of [`compare`].
     fn path(mic: &[f32], system: &[f32]) -> EchoPath {
-        let playing = vec![true; mic.len().div_ceil(AEC_FRAME)];
-        echo_path(mic, system, &playing, &|| false).expect("compared")
+        compare(mic, system)
+            .into_iter()
+            .map(|block| block.path)
+            .max_by(|a, b| a.ratio.total_cmp(&b.ratio))
+            .expect("compared")
+    }
+
+    /// `audio` `seconds` earlier: the system channel queued behind the
+    /// microphone.
+    fn ahead(audio: &[f32], seconds: f64) -> Vec<f32> {
+        audio[s(seconds)..]
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(0.0, s(seconds)))
+            .collect()
     }
 
     /// `system` as a room echoes it, at `gain`, `delay(t)` seconds late at
@@ -1985,17 +2152,12 @@ mod tests {
     #[test]
     fn the_echo_check_finds_a_copy_of_the_speakers_at_its_delay() {
         let system = bursts(12.0, 7);
-        let early: Vec<f32> = system[s(0.15)..]
-            .iter()
-            .copied()
-            .chain(std::iter::repeat_n(0.0, s(0.15)))
-            .collect();
         let voice = only(&louder(&talk(12.0, 3), 0.3), span(6.0, 9.0));
         for (label, echo, delay) in [
             ("60 ms late", echo_of(&system, 0.06, 0.3), 0.06),
-            ("300 ms late", echo_of(&system, 0.3, 0.3), 0.3),
-            // The system channel queued behind the microphone.
-            ("150 ms early", louder(&early, 0.3), -0.15),
+            // As late, and as early, as the canceller takes one out.
+            ("400 ms late", echo_of(&system, 0.4, 0.3), 0.4),
+            ("145 ms early", louder(&ahead(&system, 0.145), 0.3), -0.145),
             ("46 dB down", echo_of(&system, 0.06, 0.005), 0.06),
         ] {
             let found = path(&microphone(&[&echo, &voice]), &system);
@@ -2003,6 +2165,25 @@ mod tests {
             assert!(found.ratio > PATH_FOUND, "{label}: {found:?}");
             let lag = (delay * RATE as f64).round() as isize;
             assert!(found.lag.abs_diff(lag) <= 2, "{label}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn echo_out_of_the_cancellers_reach_is_left_alone() {
+        // A copy 150 ms early or 450 ms late: AEC3 took out 4 dB and under
+        // 1 dB of real speech's, and would only work on the voice, so it is
+        // not looked for (any echo turn is left to the text backstop).
+        let system = bursts(12.0, 7);
+        let voice = only(&louder(&talk(12.0, 3), 0.3), span(6.0, 9.0));
+        for (label, echo) in [
+            ("150 ms early", louder(&ahead(&system, 0.15), 0.3)),
+            ("450 ms late", echo_of(&system, 0.45, 0.3)),
+        ] {
+            let mic = microphone(&[&echo, &voice]);
+            let found = path(&mic, &system);
+            println!("{label}: {found:?}");
+            assert!(found.ratio < PATH_FOUND, "{label}: {found:?}");
+            assert_no_echo(&mic, &system);
         }
     }
 
@@ -2020,6 +2201,18 @@ mod tests {
             println!("{label}: {found:?}");
             assert!(found.ratio > PATH_FOUND, "{label}: {found:?}");
         }
+        // The speakers playing for 300 ms every 15 s over three minutes,
+        // realigned after each pause (9 ms later each time). Fails with
+        // blocks of so many frames, which then span minutes.
+        let sparse: Vec<f32> = bursts(180.0, 7)
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % s(15.0) < s(0.3) { v } else { 0.0 })
+            .collect();
+        let echo = moving_echo(&sparse, |t| 0.04 + 0.009 * (t / 15.0).floor(), 0.0006);
+        let found = path(&microphone(&[&echo]), &sparse);
+        println!("now and then: {found:?}");
+        assert!(found.ratio > PATH_FOUND, "now and then: {found:?}");
     }
 
     #[test]
@@ -2047,6 +2240,14 @@ mod tests {
                 );
             }
         }
+        // Takes shorter than a frame; under 250 ms, none is compared.
+        let (mic, system) = (microphone(&[&talk(1.0, 3)]), bursts(1.0, 7));
+        for seconds in [0.25, 0.4, 0.6, 0.8] {
+            let found = path(&mic[..s(seconds)], &system[..s(seconds)]);
+            println!("{seconds} s: {found:?}");
+            assert!(found.ratio < PATH_FOUND, "{seconds} s: {found:?}");
+        }
+        assert!(compare(&mic[..s(0.24)], &system[..s(0.24)]).is_empty());
     }
 
     #[test]
