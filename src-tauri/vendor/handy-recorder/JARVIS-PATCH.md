@@ -62,9 +62,10 @@ Known limits / next steps:
   (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, excluding our PID; `wasapi` crate, MIT,
   build >= 20348) would exclude it, deliver silence natively and follow default-device and
   Bluetooth hands-free switches.
-- No echo cancellation: with speakers (not headphones) the microphone also hears the system
-  audio (the app drops microphone speech that only echoes it). `sonora` (BSD-3, pure-Rust
-  WebRTC AEC3) with the loopback as reference would remove it at the source.
+- No echo cancellation in the recorder: with speakers (not headphones) the microphone also
+  hears the system audio. The app cancels it after the recording, per source
+  (`src-tauri/src/sources.rs`, `sonora`: BSD-3, pure-Rust WebRTC AEC3, the system channel as
+  reference); live (VAD-gated, streaming) Mixed capture would need it here.
 - Mixed averages the microphone's channels (the channel selection doesn't apply).
 - If the Windows keep-alive render stream can't be started (logged as a warning), a System
   recording made while nothing plays can still hit the watchdog; Mixed is unaffected (the

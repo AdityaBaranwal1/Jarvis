@@ -73,7 +73,8 @@ a new branch either `git merge vX.Y.Z`, or start from `vX.Y.Z` and cherry-pick t
 - the post-processing connection pre-warm (`llm_client::prewarm_connection`)
 - the capture source (vendored `handy-recorder` with loopback and mixed-capture patches,
   `src-tauri/vendor/handy-recorder/JARVIS-PATCH.md` — re-vendor it when upstream bumps the crate);
-  each Mixed source transcribed on its own and interleaved by time (`src-tauri/src/sources.rs`)
+  each Mixed source transcribed on its own and interleaved by time, the speakers' echo cancelled
+  out of the microphone first (`src-tauri/src/sources.rs`, `sonora` WebRTC AEC3)
 - optional remote transcription (`src-tauri/src/remote_stt.rs`)
 - dropped upstream-only files (CI workflows, flake, contributing docs, sponsor images)
 

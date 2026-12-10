@@ -10,6 +10,23 @@ default-run = "jarvis"
 [profile.dev]
 incremental = true # Compile your binary in smaller steps.
 
+# Jarvis: the echo canceller runs over a whole Mixed recording at stop; built
+# unoptimised it would take seconds per minute of audio.
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
@@ -49,6 +66,8 @@ serde_json = "1"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 anyhow = "1.0.95"
 hound = "3.5.1"
+# Jarvis: echo cancellation for Mixed recordings (WebRTC AEC3, pure Rust).
+sonora = "0.3.0"
 log = "0.4.25"
 env_filter = "0.1.0"
 tokio = { version = "1.43.0", features = ["process"] }

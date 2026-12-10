@@ -1073,9 +1073,9 @@ impl TranscriptionManager {
     }
 
     /// Jarvis: a Mixed recording, each source transcribed on its own (see
-    /// `crate::sources`): each channel is cut into speech, the stretches of
-    /// microphone speech that only echo the speakers are dropped, and every
-    /// turn is transcribed separately, then the texts are put in time order
+    /// `crate::sources`): the speakers' echo is cancelled out of the
+    /// microphone, each channel is cut into speech, and every turn is
+    /// transcribed separately, then the texts are put in time order
     /// (labelled per the `mixed_speaker_labels` setting).
     ///
     /// With `allow_remote` and remote transcription configured, each turn
@@ -1085,7 +1085,7 @@ impl TranscriptionManager {
     /// error.
     pub async fn transcribe_sources(
         &self,
-        tracks: SourceTracks,
+        mut tracks: SourceTracks,
         allow_remote: bool,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<Transcription> {
@@ -1094,7 +1094,7 @@ impl TranscriptionManager {
         // Every local run of this transcription stops on a cancel from here.
         let mark = self.engine.cancel_mark();
         let cancelled = || anyhow::anyhow!("Transcription cancelled");
-        let Some(turns) = self.plan_source_turns(&tracks, &settings, &is_cancelled) else {
+        let Some(turns) = self.plan_source_turns(&mut tracks, &settings, &is_cancelled) else {
             return Err(cancelled());
         };
         if turns.is_empty() {
@@ -1110,7 +1110,7 @@ impl TranscriptionManager {
             self.initiate_model_load(true);
         }
         let mut texts = Vec::with_capacity(turns.len());
-        for turn in turns {
+        for (turn, likeness) in turns {
             if is_cancelled() {
                 return Err(cancelled());
             }
@@ -1141,9 +1141,9 @@ impl TranscriptionManager {
                 Some(done) => done,
                 None => self.decode_turn(clip, mark)?,
             };
-            texts.push((turn, text, Some(language)));
+            texts.push((turn, likeness, text, Some(language)));
         }
-        let transcription = self.finish_sources(&tracks, texts, &settings, started);
+        let transcription = self.finish_sources(texts, &settings, started);
         self.maybe_unload_immediately("transcription");
         Ok(transcription)
     }
@@ -1155,21 +1155,22 @@ impl TranscriptionManager {
     /// again). `None` if `control` stopped it.
     pub fn transcribe_sources_in_background(
         &self,
-        tracks: SourceTracks,
+        mut tracks: SourceTracks,
         control: &dyn ChunkControl,
     ) -> Result<Option<Transcription>> {
         let settings = get_settings(&self.app_handle);
         let started = Instant::now();
-        let Some(turns) = self.plan_source_turns(&tracks, &settings, &|| !control.proceed()) else {
+        let Some(turns) = self.plan_source_turns(&mut tracks, &settings, &|| !control.proceed())
+        else {
             return Ok(None);
         };
         let total = turns
             .iter()
-            .map(|turn| sources::clip_len(tracks.track(turn.source), &turn.range))
+            .map(|(turn, _)| sources::clip_len(tracks.track(turn.source), &turn.range))
             .sum();
         let mut texts = Vec::with_capacity(turns.len());
         let mut before = 0;
-        for turn in turns {
+        for (turn, likeness) in turns {
             let clip = sources::clip(tracks.track(turn.source), &turn.range);
             let len = clip.len();
             let progress = TurnProgress {
@@ -1184,27 +1185,38 @@ impl TranscriptionManager {
             };
             // A long turn's chunks come back as paragraphs; it is one run.
             let text = chunking::join_transcripts(&text.split("\n\n").collect::<Vec<_>>());
-            texts.push((turn, text, language));
+            texts.push((turn, likeness, text, language));
             before += len;
         }
-        Ok(Some(
-            self.finish_sources(&tracks, texts, &settings, started),
-        ))
+        Ok(Some(self.finish_sources(texts, &settings, started)))
     }
 
-    /// Jarvis: a Mixed recording's turns (see `crate::sources`): each
+    /// Jarvis: a Mixed recording's turns (see `crate::sources`), each with
+    /// how much it still sounds like the speakers once their echo is cancelled
+    /// (the text backstop's `echo_likeness`; 0 for the system's turns, and
+    /// for microphone turns with no system speech near them). The speakers'
+    /// echo is cancelled out of `tracks.mic` first, so the microphone's
+    /// speech is found, and later clipped, from what the user said. Each
     /// channel's speech by Silero (by loudness with VAD off, or if Silero
-    /// fails), less the stretches of microphone speech that only echo the
-    /// speakers. `None` if `is_cancelled` turned true meanwhile.
+    /// fails). `None` if `is_cancelled` turned true meanwhile.
     fn plan_source_turns(
         &self,
-        tracks: &SourceTracks,
+        tracks: &mut SourceTracks,
         settings: &AppSettings,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Option<Vec<sources::Turn>> {
+    ) -> Option<Vec<(sources::Turn, f32)>> {
         if is_cancelled() {
             return None;
         }
+        let cancelling = Instant::now();
+        let raw = std::mem::take(&mut tracks.mic);
+        tracks.mic = sources::cancel_echo(&raw, &tracks.system, is_cancelled)?;
+        info!(
+            "Mixed capture: echo cancelled in {}ms (microphone {:+.1} dB)",
+            cancelling.elapsed().as_millis(),
+            sources::level_change_db(&raw, &tracks.mic)
+        );
+        drop(raw);
         let speech = |source: Source| -> Option<Vec<std::ops::Range<usize>>> {
             let track = tracks.track(source);
             if !settings.vad_enabled {
@@ -1223,32 +1235,35 @@ impl TranscriptionManager {
         };
         let mine = speech(Source::Me)?;
         let theirs = speech(Source::Them)?;
-        let mut own = Vec::with_capacity(mine.len());
-        let mut echo_only = 0;
-        for segment in &mine {
-            if is_cancelled() {
-                return None;
-            }
-            if theirs.iter().any(|their| sources::overlaps(segment, their)) {
-                let local = sources::local_speech(&tracks.mic, &tracks.system, segment);
-                echo_only += usize::from(local.is_empty());
-                own.extend(local);
-            } else {
-                own.push(segment.clone());
-            }
-        }
-        if echo_only > 0 {
-            info!("Mixed capture: dropped {echo_only} microphone segment(s) that only echo the speakers");
-        }
-        let turns = sources::plan_turns(&own, &theirs);
+        let turns = sources::plan_turns(&mine, &theirs);
         debug!(
-            "Mixed capture: {} turn(s) from {} microphone stretch(es) ({} segment(s)) and {} system segment(s)",
+            "Mixed capture: {} turn(s) from {} microphone and {} system segment(s)",
             turns.len(),
-            own.len(),
             mine.len(),
             theirs.len()
         );
-        Some(turns)
+        let theirs: Vec<_> = turns
+            .iter()
+            .filter(|turn| turn.source == Source::Them)
+            .map(|turn| turn.range.clone())
+            .collect();
+        Some(
+            turns
+                .into_iter()
+                .map(|turn| {
+                    let near_theirs = turn.source == Source::Me
+                        && theirs
+                            .iter()
+                            .any(|their| sources::may_echo(&turn.range, their));
+                    let likeness = if near_theirs {
+                        sources::echo_correlation(&tracks.mic, &tracks.system, &turn.range)
+                    } else {
+                        0.0
+                    };
+                    (turn, likeness)
+                })
+                .collect(),
+        )
     }
 
     /// Jarvis: a Mixed recording's transcript from its turns' texts (and
@@ -1256,40 +1271,33 @@ impl TranscriptionManager {
     /// speakers are dropped, the rest put in time order.
     fn finish_sources(
         &self,
-        tracks: &SourceTracks,
-        texts: Vec<(sources::Turn, String, Option<LanguageDecision>)>,
+        texts: Vec<(sources::Turn, f32, String, Option<LanguageDecision>)>,
         settings: &AppSettings,
         started: Instant,
     ) -> Transcription {
-        // The backstop for echo the envelopes missed: microphone text that
-        // repeats, in order, what the speakers said at the same time, and
-        // sounds like them.
+        // The backstop for echo the canceller let through (before it
+        // adapted, say): microphone text that sounded like the speakers and
+        // repeats, in order, what they said around then.
         let echoes: Vec<bool> = texts
             .iter()
-            .map(|(turn, text, _)| {
+            .map(|(turn, likeness, text, _)| {
                 turn.source == Source::Me && {
                     let theirs: Vec<&str> = texts
                         .iter()
-                        .filter(|(other, _, _)| {
+                        .filter(|(other, _, _, _)| {
                             other.source == Source::Them
-                                && sources::overlaps(&turn.range, &other.range)
+                                && sources::may_echo(&turn.range, &other.range)
                         })
-                        .map(|(_, text, _)| text.as_str())
+                        .map(|(_, _, text, _)| text.as_str())
                         .collect();
                     !theirs.is_empty()
-                        && sources::repeats_the_speakers(
-                            &tracks.mic,
-                            &tracks.system,
-                            &turn.range,
-                            text,
-                            &theirs.join(" "),
-                        )
+                        && sources::repeats_the_speakers(*likeness, text, &theirs.join(" "))
                 }
             })
             .collect();
         let mut kept = Vec::new();
         let mut language: Option<(usize, LanguageDecision)> = None;
-        for ((turn, text, decision), echo) in texts.into_iter().zip(echoes) {
+        for ((turn, _, text, decision), echo) in texts.into_iter().zip(echoes) {
             if echo {
                 info!("Mixed capture: dropped a microphone turn that repeats the speakers");
                 continue;
