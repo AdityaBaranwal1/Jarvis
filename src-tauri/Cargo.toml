@@ -26,6 +26,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sonora-simd]
 opt-level = 3
+# And the echo check's FFTs (sources.rs, echo_path) before it.
+[profile.dev.package.rustfft]
+opt-level = 3
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
