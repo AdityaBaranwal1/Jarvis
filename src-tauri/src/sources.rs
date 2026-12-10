@@ -60,10 +60,13 @@ const AEC_REFERENCE_PEAK: f32 = 0.5;
 /// only be clear after a stretch of both talking), then, in a short take,
 /// again from the start until it has heard this many frames of them playing
 /// (10 s: AEC3 leaves its start-up state, and its headset detector decides,
-/// after about 6 s of it), but not past this many frames in all (120 s).
+/// after about 6 s of it), but going round again stops at this many frames
+/// in all (120 s; the first time through is never cut short).
 /// Only if they last at least this many frames (1 s) are they looped:
 /// round and round a few frames, its filter would learn to predict even
-/// the user's own sounds. Then this many frames of silence (500 ms).
+/// the user's own sounds. (A take that short is then too short to find an
+/// echo in, and is left as it is, echo or not.) Then this many frames of
+/// silence (500 ms).
 const AEC_ADAPT_TAIL: usize = 70;
 const AEC_ADAPT_PLAYING: usize = 1000;
 const AEC_ADAPT_MAX: usize = 12000;
@@ -304,12 +307,12 @@ pub fn cancel_echo(
             unknown_loss.get_or_insert(canceller.statistics().echo_return_loss);
             heard += usize::from(playing[j]);
         }
-        drop(adapt);
         let loss = canceller.statistics().echo_return_loss;
         let echo_found = match (unknown_loss.flatten(), loss) {
             (Some(unknown), Some(loss)) => loss > unknown + AEC_FOUND_ERL,
             _ => false,
         };
+        drop(adapt);
         if !echo_found {
             return Ok(Some(EchoCancelling::NoEcho));
         }
@@ -443,13 +446,20 @@ pub fn echo_correlation(mic: &[f32], system: &[f32], range: &Range<usize>) -> f3
     let origin = (range.start - from) / ENV_FRAME;
     let mut best = 0.0f32;
     for trail in -(ECHO_MAX_LEAD as isize)..=(ECHO_MAX_TRAIL as isize) {
-        // The microphone trails the system channel by `trail` frames.
+        // The microphone trails the system channel by `trail` frames: its
+        // frame `i` lines up with system frame `at + i`. Near either end of
+        // the recording, only the frames both have are compared.
         let at = origin as isize - trail;
-        if at < 0 || at as usize + mic_env.len() > sys_env.len() {
+        let first = (-at).max(0) as usize;
+        let end = mic_env
+            .len()
+            .min((sys_env.len() as isize - at).max(0) as usize);
+        if end < first + (mic_env.len() / 2).max(5) {
             continue;
         }
-        let at = at as usize;
-        if let Some(r) = correlation(&mic_env, &sys_env[at..at + mic_env.len()]) {
+        let sys_first = (at + first as isize) as usize;
+        let sys = &sys_env[sys_first..sys_first + end - first];
+        if let Some(r) = correlation(&mic_env[first..end], sys) {
             best = best.max(r);
         }
     }
@@ -903,6 +913,34 @@ mod tests {
             .collect()
     }
 
+    /// Like [`bursts`], but at an uneven pace, as people talk: syllables of
+    /// 80 to 320 ms, gaps of up to 240 ms, now and then a pause of up to a
+    /// second.
+    fn talk(seconds: f64, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        let mut random = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut audio = Vec::with_capacity(s(seconds));
+        while audio.len() < s(seconds) {
+            let syllable = s(0.08 + 0.24 * f64::from(random()));
+            let loudness = 0.5 + random();
+            for i in 0..syllable {
+                let shape = (std::f32::consts::PI * i as f32 / syllable as f32).sin();
+                audio.push((random() - 0.5) * shape * loudness);
+            }
+            let gap = if random() < 0.15 {
+                0.3 + 0.7 * random()
+            } else {
+                0.24 * random()
+            };
+            audio.extend(std::iter::repeat_n(0.0, s(f64::from(gap))));
+        }
+        audio.truncate(s(seconds));
+        audio
+    }
+
     /// What a room makes of the speakers: `system` `delay` seconds later at
     /// `gain`, with a fainter reflection 25 ms after that.
     fn echo_of(system: &[f32], delay: f64, gain: f32) -> Vec<f32> {
@@ -1033,6 +1071,14 @@ mod tests {
         assert!(lost.iter().all(|&l| l < 9.0), "{lost:?}");
         assert!(level_db(&voice, span(0.0, 8.0)) - level_db(&cleaned, span(0.0, 8.0)) < 6.0);
         assert!(follows > 0.8, "follows the voice at {follows:.2}");
+        // An echo 300 ms late, 12 dB down, the user starting half a second
+        // after the speakers.
+        let late = only(&voice, span(0.5, 8.0));
+        let mic = microphone(&[&echo_of(&system, 0.3, 0.25), &late]);
+        let cleaned = cancelled(&mic, &system);
+        let lost = drops(&late, &cleaned, 1.0, 8.0, 1.0);
+        println!("late echo, voice down per second {lost:.1?}");
+        assert!(lost.iter().all(|&l| l < 9.0), "late echo: {lost:?}");
     }
 
     #[test]
@@ -1085,6 +1131,40 @@ mod tests {
         println!("speakers later: echo down {removed:.1?}, voice down {lost:.1?}");
         assert!(removed.iter().all(|&r| r > 15.0), "{removed:?}");
         assert!(lost.iter().all(|&l| l < 9.0), "{lost:?}");
+    }
+
+    #[test]
+    fn switching_between_headphones_and_speakers_mid_take() {
+        // Headphones then speakers from 15 s, or speakers then headphones
+        // (plugged in) from 15 s; the user talking on headphones about as
+        // loud as the speakers' echo was. The echo goes, and the voice
+        // stays, though the canceller, having learned the speakers' echo,
+        // still treats it a little as if they could be heard. (A voice far
+        // quieter than that echo loses more: 6 dB at 15 dB under it.)
+        let system = bursts(30.0, 7);
+        let echo = echo_of(&system, 0.06, 0.1);
+        let user = louder(&talk(30.0, 3), 0.1);
+        for (talking, speakers, label) in [
+            (span(0.0, 13.0), span(15.0, 30.0), "headphones first"),
+            (span(17.0, 30.0), span(0.0, 15.0), "speakers first"),
+        ] {
+            let voice = only(&user, talking.clone());
+            let mic = microphone(&[&only(&echo, speakers.clone()), &voice]);
+            let cleaned = cancelled(&mic, &system);
+            let seconds =
+                |range: &Range<usize>| (range.start / RATE) as f64..(range.end / RATE) as f64;
+            let (talk, play) = (seconds(&talking), seconds(&speakers));
+            let lost = level_db(&mic, talking.clone()) - level_db(&cleaned, talking.clone());
+            let worst = drops(&mic, &cleaned, talk.start, talk.end, 1.0)
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            let removed = drops(&mic, &cleaned, play.start + 1.0, play.end, 1.0);
+            println!(
+                "{label}: voice down {lost:.1} (worst second {worst:.1}), echo down {removed:.1?}"
+            );
+            assert!(lost < 4.0 && worst < 12.0, "{label}: {lost:.1}, {worst:.1}");
+            assert!(removed.iter().all(|&r| r > 15.0), "{label}: {removed:?}");
+        }
     }
 
     #[test]
@@ -1206,6 +1286,16 @@ mod tests {
             .collect();
         let early = microphone(&[&louder(&early, 0.2)]);
         assert!(echo_correlation(&early, &system, &range) > 0.9);
+        // Also right at either end of the recording, where only part of the
+        // other channel lines up.
+        assert!(
+            echo_correlation(&late, &system, &span(0.0, 1.5)) > 0.9,
+            "late, at the start"
+        );
+        assert!(
+            echo_correlation(&early, &system, &span(2.5, 4.0)) > 0.9,
+            "early, at the end"
+        );
         // Someone else's speech doesn't follow the speakers.
         let voice = microphone(&[&bursts(4.0, 3)]);
         assert!(echo_correlation(&voice, &system, &range) < ECHO_TEXT_CORRELATION);
@@ -1381,24 +1471,33 @@ mod tests {
         // speech over it, 1.5 s phrases with half a second between: the fan
         // alone isn't speech.
         let fan = noise(20.0, 13, 0.002);
-        let track: Vec<f32> = (0..s(20.0))
-            .map(|i| {
-                let t = i as f32 / RATE as f32;
-                let voice = if t >= 8.0 && (t - 8.0) % 2.0 < 1.5 {
-                    (i as f32 * 0.07).sin() * 0.014
-                } else {
-                    0.0
-                };
-                if i < s(1.0) {
-                    0.0
-                } else {
-                    fan[i] * (1.0 + 0.25 * (t * 0.5).sin()) + voice
-                }
-            })
-            .collect();
-        let found = loud_stretches(&track);
+        let track = |pausing: bool| -> Vec<f32> {
+            (0..s(20.0))
+                .map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    let talking = t >= 8.0 && (!pausing || (t - 8.0) % 2.0 < 1.5);
+                    let voice = if talking {
+                        (i as f32 * 0.07).sin() * 0.014
+                    } else {
+                        0.0
+                    };
+                    if i < s(1.0) {
+                        0.0
+                    } else {
+                        fan[i] * (1.0 + 0.25 * (t * 0.5).sin()) + voice
+                    }
+                })
+                .collect()
+        };
+        let found = loud_stretches(&track(true));
         assert_eq!(found.len(), 6, "{found:?}");
         assert!(found[0].start.abs_diff(s(8.0)) <= ENV_FRAME, "{found:?}");
+        // Speech that never pauses to let the fan be heard: nothing tells
+        // the fan before it from someone quiet, so it is kept, as VAD off
+        // keeps what it can't rule out.
+        let found = loud_stretches(&track(false));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].start.abs_diff(s(1.0)) <= ENV_FRAME, "{found:?}");
     }
 
     #[test]

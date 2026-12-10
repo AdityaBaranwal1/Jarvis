@@ -1228,6 +1228,9 @@ impl TranscriptionManager {
             let track = tracks.track(source);
             if !settings.vad_enabled {
                 // VAD off: nothing the detector would miss is dropped.
+                debug!(
+                    "Mixed capture: VAD off; finding speech on the {source:?} channel by loudness"
+                );
                 return Some(sources::loud_stretches(track));
             }
             match create_detector(settings.vad_backend, &self.app_handle)
@@ -1308,6 +1311,16 @@ impl TranscriptionManager {
             if echo {
                 info!("Mixed capture: dropped a microphone turn that repeats the speakers");
                 continue;
+            }
+            if text.trim().is_empty() {
+                debug!(
+                    "Mixed capture: the {:?} turn at {:.1}-{:.1} s came back empty",
+                    turn.source,
+                    turn.range.start as f64
+                        / f64::from(crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE),
+                    turn.range.end as f64
+                        / f64::from(crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE)
+                );
             }
             // The language of the longest turn with any text.
             let length = turn.range.len();
